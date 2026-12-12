@@ -181,7 +181,7 @@ Media capture is not a separate module: it lives in `audio::device` and
 | `akku::bio` | Biology domain (may become a family as it grows) |
 | `akku::econ` | Economics/finance domain (may become a family as it grows) |
 | `akku::color` | RGB, HSL, OKLCH, hex, contrast |
-| `akku::pdf` | PDF generation/reading |
+| `akku::pdf` | PDF reading (objects, text with geometry, forms) and writing (incremental updates, layers/OCG, annotations, standard-14 text); no rendering |
 | `akku::ui` | UI components (native + `wasm32`) |
 | `akku::webview` | System WebView applications |
 
