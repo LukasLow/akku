@@ -4,6 +4,11 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [changie](https://changie.dev/) for fragments.
 
+
+## 0.0.3 - 2026-12-21
+### Changed
+* Enable Akku modules by Cargo feature. The default set is empty. Use full to restore all 0.0.2 modules or native for all modules without external dependencies, including the plain HTTP client. Use http-client for the client alone. The new akku features command previews dependency flags from Rust source.
+
 ## 0.0.2 - 2026-11-28
 ### Added
 * Land 37 modules in a one-folder-per-module layout (each with tests.rs and meta.toml), apply the Wave-2 security bugfix pass, and add the akku catalog gen/check generator.
