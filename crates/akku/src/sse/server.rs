@@ -140,7 +140,7 @@ impl<W: Write> SseWriter<W> {
 }
 
 /// Buffered SSE response builder that works under `--no-default-features` and integrates
-/// with [`crate::http`] (`axum::response::IntoResponse`) when the `http` feature is enabled.
+/// with `crate::http` (`axum::response::IntoResponse`) when the `http` feature is enabled.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SseResponse {
     wire: String,

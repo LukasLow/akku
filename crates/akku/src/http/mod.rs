@@ -1,14 +1,21 @@
 //! HTTP routing, server boundary, core types, and HTTP/1.1 client.
 //!
-//! The v0.1 implementation keeps axum 0.8 behind a small, stable Akku API for
-//! serving ([`App`], [`Path`], [`Request`], [`Response`], [`ResponseBuilder`],
-//! and the attribute macros [`get`], [`post`], [`put`], [`patch`], [`delete`],
-//! and [`main`]), defines Akku-owned HTTP vocabulary types ([`Method`],
-//! [`StatusCode`], [`Headers`]), and ships a zero-dependency HTTP/1.1 client
-//! under [`client`]. The raw axum router remains available through
-//! [`App::into_axum`] as an explicit escape hatch.
+//! The `http-client` feature enables the synchronous HTTP/1.1 [client] and
+//! shared [types] without external dependencies. It supports plain HTTP only.
+//!
+//! The `http` feature also enables the axum-backed server, attribute macros
+//! and the `App::into_axum` escape hatch.
+//!
+//! ```
+//! use akku::http::client::{Client, ClientError};
+//!
+//! let result = Client::new().get("https://example.com").send();
+//! assert!(matches!(result, Err(ClientError::UnsupportedScheme(_))));
+//! ```
 //!
 //! ```no_run
+//! # #[cfg(all(feature = "http", feature = "html"))]
+//! # mod example {
 //! use akku::html::Html;
 //! use akku::http::{App, Path, Result};
 //!
@@ -21,12 +28,16 @@
 //! async fn main() -> Result<()> {
 //!     App::new().mount(user).serve("127.0.0.1:3000").await
 //! }
+//! # }
+//! # fn main() {}
 //! ```
 
 pub mod client;
+#[cfg(feature = "http")]
 pub mod server;
 pub mod types;
 
+#[cfg(feature = "http")]
 pub use server::{
     __private, delete, get, main, ok_html, ok_json_raw, ok_text, patch, post, put, redirect,
     status_text, App, Error, Mount, Path, Request, Response, ResponseBuilder, Result, Router,
