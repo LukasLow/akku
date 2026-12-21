@@ -3,9 +3,21 @@
 Akku is a pragmatic Rust battery pack: one dependency, one namespace, clear
 APIs, opt-in power. It is **not** a replacement for the Rust standard library.
 
+Starting with 0.0.3, the default feature set is empty. Enable modules by
+name. Cargo includes their prerequisites automatically.
+
+- `features = ["json"]` builds the JSON module without external dependencies.
+- `features = ["native"]` enables all dependency-free modules.
+- `features = ["full"]` restores the complete 0.0.2 API, including HTTP.
+- `http-client` enables the synchronous, plain HTTP/1.1 client without the server.
+- `http` brings in axum, Tokio and the route macros. `html` works independently.
+- `task` and `net` share a reactor and enable each other. `diff` enables `text`.
+
+For the web example below, use:
+
 ```toml
 [dependencies]
-akku = "0.0.1"
+akku = { version = "0.0.3", features = ["html", "http"] }
 ```
 
 ```rust
@@ -40,15 +52,18 @@ cargo run
 # http://127.0.0.1:3000/users/7
 ```
 
+Use `akku features [path]` from [akku-cli](crates/akku-cli/README.md) to preview
+a `cargo add` command for explicit module paths. It does not modify files.
+
 ## Status
 
-`0.0.1` is published:
+Packages on crates.io:
 
 - [akku](https://crates.io/crates/akku)
 - [akku-drive](https://crates.io/crates/akku-drive)
 - [akku-cli](https://crates.io/crates/akku-cli)
 
-It is deliberately small:
+The web example uses:
 
 - `akku::html` — trusted HTML and escaping
 - `akku::http` — attribute routes, `App`, `Request`, `Response`, `Path`, `Result`
@@ -65,9 +80,9 @@ Akku uses flat domain modules, not one crate per concept:
 ```text
 akku::html
 akku::http
-akku::json     (planned)
-akku::time     (planned)
-akku::units    (planned)
+akku::json
+akku::time
+akku::units
 ```
 
 There is no global `akku::get`, `akku::Value` or `akku::Server`. The rules and
