@@ -19,7 +19,7 @@ homepage = "https://github.com/LukasLow/akku"
 akku = { path = "crates/akku", version = "0.0.3" }
 akku-drive = { path = "crates/akku-drive", version = "0.0.3" }
 axum = "=0.8.9"
-tokio = { version = "=1.54.1", features = ["rt-multi-thread", "net"] }
+tokio = { version = "=1.55.0", features = ["rt-multi-thread", "net"] }
 proc-macro2 = "1"
 quote = "1"
 syn = { version = "2", features = ["full"] }
