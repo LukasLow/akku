@@ -5,4 +5,4 @@ edition.workspace = true
 publish = false
 
 [dependencies]
-akku.workspace = true
+akku = { workspace = true, features = ["http", "html"] }

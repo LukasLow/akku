@@ -520,6 +520,20 @@
       "path": "crates/akku/src/text"
     },
     {
+      "name": "vfs",
+      "family": null,
+      "status": "native",
+      "wasm32": true,
+      "feature": null,
+      "wave": 2,
+      "summary": "Protocol-neutral async virtual filesystem trait layer, in-memory backend, and conformance kit.",
+      "owners": ["LukasLow"],
+      "tags": ["vfs", "filesystem", "async", "storage"],
+      "derived_tags": ["native-0dep", "wasm32"],
+      "source": null,
+      "path": "crates/akku/src/vfs"
+    },
+    {
       "name": "ws",
       "family": null,
       "status": "native",

@@ -1,0 +1,3 @@
+kind: Added
+body: Add `akku::vfs` (`Filesystem`, `DynFilesystem`, `MemFs`, `resolve`, neutral types/errors/limits, and the `vfs::testing` conformance kit).
+time: 2026-12-25T06:48:00Z

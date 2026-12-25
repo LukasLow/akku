@@ -2,7 +2,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use super::error::Result;
+use super::error::{Error, ErrorKind, Result};
 use super::types::{
     Access, Attr, Caller, DirCursor, DirPage, FsInfo, FsStat, Limits, Name, NodeId, ReadResult,
 };
@@ -110,8 +110,9 @@ pub trait Filesystem: Send + Sync {
         want: Access,
     ) -> impl Future<Output = Result<Access>> + Send {
         async move {
-            let _ = (caller, id, want);
-            todo!()
+            let attr = self.getattr(caller, id).await?;
+            let granted = Access::from_mode(caller, &attr, self.info().read_only);
+            Ok(want.intersection(granted))
         }
     }
 
@@ -126,8 +127,8 @@ pub trait Filesystem: Send + Sync {
         id: NodeId,
     ) -> impl Future<Output = Result<Vec<u8>>> + Send {
         async move {
-            let _ = (caller, id);
-            todo!()
+            let _ = self.getattr(caller, id).await?;
+            Err(Error::new(ErrorKind::InvalidInput, "node is not a symlink"))
         }
     }
 
@@ -137,8 +138,8 @@ pub trait Filesystem: Send + Sync {
     /// and returns [`FsStat::unknown`].
     fn statfs(&self, caller: &Caller, id: NodeId) -> impl Future<Output = Result<FsStat>> + Send {
         async move {
-            let _ = (caller, id);
-            todo!()
+            let _ = self.getattr(caller, id).await?;
+            Ok(FsStat::unknown())
         }
     }
 }
@@ -563,6 +564,43 @@ pub async fn resolve<F: Filesystem + ?Sized>(
     path: &[u8],
     limits: &Limits,
 ) -> Result<Attr> {
-    let _ = (fs, caller, path, limits);
-    todo!()
+    if path.len() > limits.max_path_len {
+        return Err(Error::new(
+            ErrorKind::NameTooLong,
+            "path exceeds max_path_len",
+        ));
+    }
+
+    let mut depth: usize = 0;
+    for seg in path.split(|&b| b == b'/') {
+        if seg.is_empty() {
+            continue;
+        }
+        depth = depth
+            .checked_add(1)
+            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "path exceeds max_path_depth"))?;
+        if depth > limits.max_path_depth {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "path exceeds max_path_depth",
+            ));
+        }
+    }
+
+    for seg in path.split(|&b| b == b'/') {
+        if seg.is_empty() {
+            continue;
+        }
+        let _ = Name::new(seg, limits)?;
+    }
+
+    let mut current = fs.getattr(caller, fs.root()).await?;
+    for seg in path.split(|&b| b == b'/') {
+        if seg.is_empty() {
+            continue;
+        }
+        let name = Name::new(seg, limits)?;
+        current = fs.lookup(caller, current.id, name).await?;
+    }
+    Ok(current)
 }

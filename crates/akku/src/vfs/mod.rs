@@ -39,7 +39,8 @@
 //! Creating an in-memory tree and reading through [`Filesystem`] and [`resolve`]:
 //!
 //! ```
-//! use akku::task;
+//! use std::future::Future;
+//! use std::task::{Context, Poll, Waker};
 //! use akku::vfs::{self, Caller, Filesystem, Limits, MemFs};
 //!
 //! let fs = MemFs::new();
@@ -49,14 +50,18 @@
 //!
 //! let caller = Caller::new(1000, 1000);
 //! let limits = Limits::new();
-//! task::block_on(async {
+//! // MemFs operations complete on the first poll.
+//! let mut read = std::pin::pin!(async {
 //!     let attr = vfs::resolve(&fs, &caller, b"/docs/hello.txt", &limits).await?;
 //!     let mut buf = [0u8; 32];
 //!     let res = fs.read(&caller, attr.id, 0, &mut buf).await?;
 //!     assert_eq!(&buf[..res.len], b"hello vfs");
 //!     assert!(res.eof);
 //!     vfs::Result::Ok(())
-//! })?;
+//! });
+//! let mut cx = Context::from_waker(Waker::noop());
+//! let Poll::Ready(result) = read.as_mut().poll(&mut cx) else { panic!("pending") };
+//! result?;
 //! # Ok::<(), akku::vfs::Error>(())
 //! ```
 

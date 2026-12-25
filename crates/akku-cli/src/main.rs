@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod catalog;
+mod features;
 
 use std::env;
 use std::fs;
@@ -36,6 +37,7 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
         }
         [command, name] if command == "new" => new_project(name),
         [command, ..] if command == "new" => Err("usage: akku new <name>".to_string()),
+        [command, rest @ ..] if command == "features" => features::run(rest),
         [command, rest @ ..] if command == "catalog" => run_catalog(rest),
         [command, ..] => Err(format!("unknown command `{command}`; try `akku --help`")),
     }
@@ -117,7 +119,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-akku = "{version}"
+akku = {{ version = "{version}", features = ["html", "http"] }}
 "#,
         version = env!("CARGO_PKG_VERSION")
     );
@@ -159,6 +161,7 @@ fn print_help() {
     println!("akku {}", env!("CARGO_PKG_VERSION"));
     println!();
     println!("usage:");
+    println!("  akku features [path]                 preview Cargo features from Rust source");
     println!("  akku new <name>                       create a project");
     println!("  akku catalog gen [--root <path>]      generate catalog files from meta.toml");
     println!(

@@ -248,9 +248,8 @@ pub fn discover_and_validate(root: &Path) -> Result<Vec<ModuleMeta>, String> {
     Ok(modules)
 }
 
-/// Extracts all top-level `pub mod <ident>;` declarations from `lib.rs` (excluding inline
-/// `pub mod <ident> { ... }` blocks, comments, and string literals).
-fn extract_pub_mods(src: &str) -> BTreeSet<String> {
+/// Tokenize Rust source while skipping comments and literals.
+pub(crate) fn rust_tokens(src: &str) -> Vec<(String, usize)> {
     let bytes = src.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
@@ -363,6 +362,13 @@ fn extract_pub_mods(src: &str) -> BTreeSet<String> {
         i += 1;
     }
 
+    tokens
+}
+
+/// Extracts all top-level `pub mod <ident>;` declarations from `lib.rs` (excluding inline
+/// `pub mod <ident> { ... }` blocks, comments, and string literals).
+fn extract_pub_mods(src: &str) -> BTreeSet<String> {
+    let tokens = rust_tokens(src);
     let mut out = BTreeSet::new();
     let mut idx = 0usize;
     while idx + 3 < tokens.len() {

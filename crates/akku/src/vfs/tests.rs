@@ -2536,30 +2536,11 @@ fn t61_dyn_vs_static_parity() {
     let ref_mem: &MemFs = &mem;
     let dyn_ref: &dyn DynFilesystem = &mem;
 
-    let arc_mem: Arc<MemFs> = Arc::new(fixture());
-    let box_mem: Box<MemFs> = Box::new(fixture());
-    let arc_dyn: Arc<dyn DynFilesystem> = Arc::new(fixture());
-    let box_dyn: Box<dyn DynFilesystem> = Box::new(fixture());
-
-    // Helper: zero out instance-specific id_epoch & timestamps when comparing distinct MemFs instances.
-    fn normalize(mut s: ScriptOutput) -> ScriptOutput {
-        s.info.id_epoch = 0;
-        let zero_attr = |a: &mut Attr| {
-            a.atime = UNIX_EPOCH;
-            a.mtime = UNIX_EPOCH;
-            a.ctime = UNIX_EPOCH;
-        };
-        zero_attr(&mut s.root_attr);
-        zero_attr(&mut s.a_attr);
-        zero_attr(&mut s.parent_root);
-        zero_attr(&mut s.parent_dir);
-        for e in &mut s.page_with_attr.entries {
-            if let Some(a) = &mut e.attr {
-                zero_attr(a);
-            }
-        }
-        s
-    }
+    // Compare every forwarding path against the same instance, including ids.
+    let arc_mem = Arc::new(&mem);
+    let box_mem = Box::new(&mem);
+    let arc_dyn: Arc<dyn DynFilesystem + '_> = Arc::new(&mem);
+    let box_dyn: Box<dyn DynFilesystem + '_> = Box::new(&mem);
 
     block_on(async {
         let out_direct = run_script(&mem).await;
@@ -2571,11 +2552,10 @@ fn t61_dyn_vs_static_parity() {
         assert_eq!(out_direct, out_dyn_ref);
         assert_eq!(out_direct, out_direct_dyn);
 
-        let base_norm = normalize(out_direct);
-        assert_eq!(normalize(run_script(&arc_mem).await), base_norm);
-        assert_eq!(normalize(run_script(&box_mem).await), base_norm);
-        assert_eq!(normalize(run_script(&arc_dyn).await), base_norm);
-        assert_eq!(normalize(run_script(&box_dyn).await), base_norm);
+        assert_eq!(run_script(&arc_mem).await, out_direct);
+        assert_eq!(run_script(&box_mem).await, out_direct);
+        assert_eq!(run_script(&arc_dyn).await, out_direct);
+        assert_eq!(run_script(&box_dyn).await, out_direct);
     });
 }
 
@@ -3379,6 +3359,7 @@ impl Filesystem for BrokenK16 {
 
 struct BrokenK17 {
     inner: MemFs,
+    huge_size: bool,
 }
 impl Filesystem for BrokenK17 {
     fn info(&self) -> FsInfo {
@@ -3388,7 +3369,11 @@ impl Filesystem for BrokenK17 {
         self.inner.root()
     }
     async fn getattr(&self, c: &Caller, id: NodeId) -> Result<Attr> {
-        self.inner.getattr(c, id).await
+        let mut attr = self.inner.getattr(c, id).await?;
+        if self.huge_size && attr.kind == NodeKind::File {
+            attr.size = u64::MAX;
+        }
+        Ok(attr)
     }
     async fn lookup(&self, c: &Caller, dir: NodeId, n: Name<'_>) -> Result<Attr> {
         self.inner.lookup(c, dir, n).await
@@ -3398,7 +3383,7 @@ impl Filesystem for BrokenK17 {
     }
     async fn read(&self, c: &Caller, id: NodeId, off: u64, buf: &mut [u8]) -> Result<ReadResult> {
         let res = self.inner.read(c, id, off, buf).await?;
-        if !buf.is_empty() && res.len > 0 {
+        if !self.huge_size && !buf.is_empty() && res.len > 0 {
             return Ok(ReadResult::new(buf.len().saturating_add(17), false));
         }
         Ok(res)
@@ -3631,7 +3616,7 @@ impl Filesystem for BrokenKC2 {
     async fn read(&self, c: &Caller, id: NodeId, off: u64, buf: &mut [u8]) -> Result<ReadResult> {
         let mut guard = FlipOnDrop {
             flag: &self.corrupted,
-            armed: true,
+            armed: id != self.root(),
         };
         yield_now().await;
         guard.armed = false;
@@ -3680,7 +3665,16 @@ fn t64_testing_check_broken_backends() {
 
     block_on(async {
         // Plan item 64 required broken backends:
-        expect_rule(&BrokenK17 { inner: fixture() }, &caller, &limits, "K17").await;
+        expect_rule(
+            &BrokenK17 {
+                inner: fixture(),
+                huge_size: false,
+            },
+            &caller,
+            &limits,
+            "K17",
+        )
+        .await;
         expect_rule(&BrokenK06 { inner: fixture() }, &caller, &limits, "K06").await;
         expect_rule(&BrokenK07 { inner: fixture() }, &caller, &limits, "K07").await;
         expect_rule(&BrokenK08 { inner: fixture() }, &caller, &limits, "K08").await;
@@ -3732,6 +3726,101 @@ fn t64_testing_check_broken_backends() {
             "expected KC2 violation, got: {rep_kc2}"
         );
     });
+}
+
+#[test]
+fn g5_size_boundaries_are_atomic() {
+    let fs = MemFs::with_limits(Limits::new(), 2, usize::MAX);
+    let id = fs.create_file(fs.root(), b"a", b"x").unwrap();
+    let limit = isize::MAX as u64;
+    let kind = if usize::BITS == 32 {
+        ErrorKind::NoSpace
+    } else {
+        ErrorKind::FileTooLarge
+    };
+    assert_eq!(fs.set_len(id, limit + 1).unwrap_err().kind(), kind);
+    assert_eq!(fs.write_all(id, limit, b"x").unwrap_err().kind(), kind);
+    // On 64-bit targets this length fits Vec's layout but cannot be allocated.
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(
+            fs.set_len(id, limit).unwrap_err().kind(),
+            ErrorKind::NoSpace
+        );
+        assert_eq!(
+            fs.write_all(id, limit - 1, b"x").unwrap_err().kind(),
+            ErrorKind::NoSpace
+        );
+    }
+    assert_eq!(fs.bytes_used(), 2);
+}
+
+#[test]
+fn g5_truncation_reuses_the_full_budget() {
+    let fs = MemFs::with_limits(Limits::new(), 13, 65536);
+    for i in 0..12 {
+        let id = fs.create_file(fs.root(), &[b'a' + i], b"").unwrap();
+        fs.set_len(id, (65536 - fs.bytes_used()) as u64).unwrap();
+        fs.set_len(id, 1).unwrap();
+        assert_eq!(fs.bytes_used(), 2 * (i as usize + 1));
+    }
+}
+
+#[test]
+fn g5_foreign_ids_are_stale() {
+    let a = MemFs::new();
+    let b = MemFs::new();
+    let file = a.create_file(a.root(), b"a", b"x").unwrap();
+    b.create_file(b.root(), b"a", b"y").unwrap();
+    block_on(assert_all_8_ops_stale(&b, a.root()));
+    block_on(assert_all_8_ops_stale(&b, file));
+}
+
+#[test]
+fn g5_untrusted_file_size() {
+    let fs = BrokenK17 {
+        inner: fixture(),
+        huge_size: true,
+    };
+    let limits = Limits::new().with_max_read_len(usize::MAX);
+    let report = block_on(testing::check(&fs, &Caller::new(0, 0), &limits, 10));
+    assert!(report.violations().iter().any(|v| v.rule == "K17"));
+}
+
+fn single_entry_pages(count: usize) -> MemFs {
+    let fs = MemFs::with_limits(Limits::new().with_max_dir_entries(1), count + 1, 65536);
+    for i in 0..count {
+        fs.create_file(fs.root(), i.to_string().as_bytes(), b"x")
+            .unwrap();
+    }
+    fs
+}
+
+#[test]
+fn g5_page_budget_is_not_a_contract_violation() {
+    let fs = single_entry_pages(2049);
+    let report = block_on(testing::check(&fs, &Caller::new(0, 0), &fs.limits(), 2));
+    report.assert_ok();
+    assert_eq!(report.nodes(), 2);
+}
+
+#[test]
+fn g5_cancellation_probes_first_child_in_long_directory() {
+    let fs = BrokenKC2 {
+        inner: single_entry_pages(65),
+        corrupted: AtomicBool::new(false),
+    };
+    let report = block_on(testing::check_cancellation(
+        &fs,
+        &Caller::new(0, 0),
+        &fs.inner.limits(),
+        2,
+    ));
+    assert_eq!(report.nodes(), 2);
+    assert!(
+        report.violations().iter().any(|v| v.rule == "KC2"),
+        "{report}"
+    );
 }
 
 #[test]
@@ -3847,4 +3936,159 @@ fn t67_concurrent_create_file_race() {
     assert_eq!(ok_count, 1);
     assert_eq!(exists_count, 3);
     assert_eq!(fs.node_count(), initial_nodes + 1);
+}
+
+#[test]
+fn g5_testing_u64_max_one_byte_reads_stays_bounded() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct HugeOneByteFile {
+        inner: MemFs,
+        file_id: NodeId,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl Filesystem for HugeOneByteFile {
+        fn info(&self) -> FsInfo {
+            self.inner.info()
+        }
+        fn root(&self) -> NodeId {
+            self.inner.root()
+        }
+        async fn getattr(&self, caller: &Caller, id: NodeId) -> vfs::Result<Attr> {
+            let mut a = self.inner.getattr(caller, id).await?;
+            if id == self.file_id {
+                a.size = u64::MAX;
+            }
+            Ok(a)
+        }
+        async fn lookup(&self, caller: &Caller, dir: NodeId, name: Name<'_>) -> vfs::Result<Attr> {
+            let mut a = self.inner.lookup(caller, dir, name).await?;
+            if a.id == self.file_id {
+                a.size = u64::MAX;
+            }
+            Ok(a)
+        }
+        async fn parent(&self, caller: &Caller, dir: NodeId) -> vfs::Result<Attr> {
+            self.inner.parent(caller, dir).await
+        }
+        async fn read(
+            &self,
+            caller: &Caller,
+            id: NodeId,
+            offset: u64,
+            buf: &mut [u8],
+        ) -> vfs::Result<ReadResult> {
+            if id == self.file_id {
+                let n = self.reads.fetch_add(1, Ordering::Relaxed) + 1;
+                assert!(n <= 64, "unbounded reads on u64::MAX file: {n}");
+                if buf.is_empty() || offset == u64::MAX {
+                    return Ok(ReadResult::new(0, offset == u64::MAX));
+                }
+                buf[0] = b'x';
+                return Ok(ReadResult::new(1, offset == u64::MAX - 1));
+            }
+            self.inner.read(caller, id, offset, buf).await
+        }
+        async fn read_dir(
+            &self,
+            caller: &Caller,
+            dir: NodeId,
+            cursor: DirCursor,
+            max_entries: usize,
+            with_attrs: bool,
+        ) -> vfs::Result<DirPage> {
+            let mut page = self
+                .inner
+                .read_dir(caller, dir, cursor, max_entries, with_attrs)
+                .await?;
+            for e in &mut page.entries {
+                if e.id == self.file_id {
+                    if let Some(a) = &mut e.attr {
+                        a.size = u64::MAX;
+                    }
+                }
+            }
+            Ok(page)
+        }
+    }
+
+    let inner = MemFs::new();
+    let root = inner.root();
+    let file_id = inner.create_file(root, b"huge.bin", b"x").unwrap();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let fs = HugeOneByteFile {
+        inner,
+        file_id,
+        reads: Arc::clone(&reads),
+    };
+    let limits = Limits::new().with_max_read_len(usize::MAX);
+    let _report = block_on(testing::check(&fs, &Caller::new(0, 0), &limits, 16));
+    assert!(
+        reads.load(Ordering::Relaxed) <= 32,
+        "expected bounded reads, got {}",
+        reads.load(Ordering::Relaxed)
+    );
+}
+
+#[test]
+fn g5_testing_single_entry_continuation_and_attr_pages_pass_k09_k11() {
+    struct ClampingDirFs {
+        inner: MemFs,
+    }
+
+    impl Filesystem for ClampingDirFs {
+        fn info(&self) -> FsInfo {
+            self.inner.info()
+        }
+        fn root(&self) -> NodeId {
+            self.inner.root()
+        }
+        async fn getattr(&self, caller: &Caller, id: NodeId) -> vfs::Result<Attr> {
+            self.inner.getattr(caller, id).await
+        }
+        async fn lookup(&self, caller: &Caller, dir: NodeId, name: Name<'_>) -> vfs::Result<Attr> {
+            self.inner.lookup(caller, dir, name).await
+        }
+        async fn parent(&self, caller: &Caller, dir: NodeId) -> vfs::Result<Attr> {
+            self.inner.parent(caller, dir).await
+        }
+        async fn read(
+            &self,
+            caller: &Caller,
+            id: NodeId,
+            offset: u64,
+            buf: &mut [u8],
+        ) -> vfs::Result<ReadResult> {
+            self.inner.read(caller, id, offset, buf).await
+        }
+        async fn read_dir(
+            &self,
+            caller: &Caller,
+            dir: NodeId,
+            cursor: DirCursor,
+            max_entries: usize,
+            with_attrs: bool,
+        ) -> vfs::Result<DirPage> {
+            let cap = if with_attrs || cursor.cookie >= Cookie::FIRST {
+                max_entries.min(1)
+            } else {
+                max_entries
+            };
+            self.inner
+                .read_dir(caller, dir, cursor, cap, with_attrs)
+                .await
+        }
+    }
+
+    let inner = MemFs::new();
+    let root = inner.root();
+    for i in 0..7 {
+        inner
+            .create_file(root, format!("f{i}.txt").as_bytes(), b"ok")
+            .unwrap();
+    }
+    let fs = ClampingDirFs { inner };
+    let report = block_on(testing::check(&fs, &Caller::new(0, 0), &Limits::new(), 32));
+    report.assert_ok();
 }
