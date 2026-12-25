@@ -835,6 +835,11 @@ thread_local! {
     static CURRENT: RefCell<Option<Arc<Shared>>> = const { RefCell::new(None) };
 }
 
+#[cfg(all(feature = "sync", not(target_arch = "wasm32")))]
+pub(crate) fn in_runtime() -> bool {
+    current().is_some()
+}
+
 fn current() -> Option<Arc<Shared>> {
     CURRENT
         .try_with(|current| current.borrow().clone())
@@ -923,7 +928,7 @@ fn with_budget<R>(poll: impl FnOnce() -> R) -> R {
 ///
 /// The wakeup runs after the next reactor turn (as for [`yield_now`]), so the
 /// caller goes behind every task that is already queued.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(feature = "sync", not(target_arch = "wasm32")))]
 pub(crate) fn poll_budget(cx: &mut Context<'_>) -> Poll<()> {
     let exhausted = BUDGET
         .try_with(|budget| budget.get() == Some(0))
@@ -938,7 +943,7 @@ pub(crate) fn poll_budget(cx: &mut Context<'_>) -> Poll<()> {
 
 /// Spends one unit of the current poll's budget after a ready I/O operation
 /// (success or error).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(feature = "sync", not(target_arch = "wasm32")))]
 pub(crate) fn consume_budget() {
     let _ = BUDGET.try_with(|budget| {
         if let Some(left) = budget.get() {
@@ -965,15 +970,19 @@ fn defer_wake(waker: &Waker) {
 
 /// Wakes every waker in `wakers`, even if some of them panic: each `wake`
 /// runs in `catch_unwind`, and the first panic is resumed after the whole
-/// batch was woken (later payloads are dropped, also inside `catch_unwind`).
+/// batch was woken (later payloads are dropped inside `catch_unwind`, and if
+/// dropping one also panics with a panicking destructor its secondary payload
+/// is forgotten so remaining wakers are never skipped).
 pub(crate) fn wake_all(wakers: impl IntoIterator<Item = Waker>) {
     let mut first_panic = None;
     for waker in wakers {
         if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(move || waker.wake())) {
             if first_panic.is_none() {
                 first_panic = Some(payload);
-            } else {
-                let _ = panic::catch_unwind(AssertUnwindSafe(move || drop(payload)));
+            } else if let Err(secondary) =
+                panic::catch_unwind(AssertUnwindSafe(move || drop(payload)))
+            {
+                std::mem::forget(secondary);
             }
         }
     }

@@ -45,6 +45,7 @@
 | `akku::net` | `native` | no | - | `@LukasLow` | std::net superset with native async TCP listeners and streams across all Tier-1 platforms. |
 | `akku::regex` | `native` | yes | - | `@LukasLow` | Zero-dependency linear-time ReDoS-safe PikeVM/NFA regular expression engine. |
 | `akku::sse` | `native` | yes | - | `@LukasLow` | Zero-dependency WHATWG Server-Sent Events parser, encoder, and stream helpers. |
+| `akku::sync` | `native` | yes | - | `@LukasLow` | std::sync superset with safe async Mutex, Semaphore, Notify, and oneshot and MPMC channels. |
 | `akku::task` | `native` | yes | - | `@LukasLow` | Zero-dependency async task executor, runtime, and cooperative cancellation. |
 | `akku::template` | `native` | yes | - | `@LukasLow` | Zero-dependency auto-escaping template engine with AST compiler, blocks, and filters. |
 | `akku::text` | `native` | yes | - | `@LukasLow` | Zero-dependency Unicode UAX #29 graphemes, text helpers, and Myers diff engine. |

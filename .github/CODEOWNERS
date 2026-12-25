@@ -27,6 +27,7 @@ crates/akku/src/net/** @LukasLow
 crates/akku/src/process/** @LukasLow
 crates/akku/src/regex/** @LukasLow
 crates/akku/src/sse/** @LukasLow
+crates/akku/src/sync/** @LukasLow
 crates/akku/src/task/** @LukasLow
 crates/akku/src/template/** @LukasLow
 crates/akku/src/term/** @LukasLow

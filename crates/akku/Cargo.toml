@@ -45,6 +45,7 @@ native = [
     "process",
     "regex",
     "sse",
+    "sync",
     "task",
     "template",
     "term",
@@ -91,6 +92,7 @@ net = ["io", "task"]
 process = []
 regex = []
 sse = ["url"]
+sync = ["task"]
 task = ["net"]
 template = ["html", "json"]
 term = []
@@ -293,6 +295,11 @@ required-features = ["regex"]
 name = "sse"
 path = "src/sse/tests.rs"
 required-features = ["sse"]
+
+[[test]]
+name = "sync"
+path = "src/sync/tests.rs"
+required-features = ["sync", "task"]
 
 [[test]]
 name = "task"

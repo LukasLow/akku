@@ -107,6 +107,8 @@ pub mod process;
 pub mod regex;
 #[cfg(feature = "sse")]
 pub mod sse;
+#[cfg(feature = "sync")]
+pub mod sync;
 #[cfg(feature = "task")]
 pub mod task;
 #[cfg(feature = "template")]

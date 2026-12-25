@@ -124,14 +124,14 @@ Pinned to the sources read on 2026-11-26. crates.io sources are pinned to the co
 
 ## Dependencies
 
-`native`: zero external crates, `std` only, **0 `unsafe` blocks**. No `sys/` submodule, so no `.github/unsafe-allowlist.txt` entry. No Cargo feature: `akku::sync` is always compiled (like `akku::io`).
+`native`: zero external crates, `std` only, **0 `unsafe` blocks**. No `sys/` submodule, so no `.github/unsafe-allowlist.txt` entry. The opt-in `sync` feature enables `task` and is included in `native`.
 
 Crate-internal coupling (no new public API outside `akku::sync`):
 
 - `akku::sync` → `akku::task` only:
-  - `crate::task::poll_budget(cx)` / `crate::task::consume_budget()`: G4 removes their `#[cfg(not(target_arch = "wasm32"))]` gates (they are pure thread-local code) so the sync primitives budget on every target (Q10).
+  - `crate::task::poll_budget(cx)` / `crate::task::consume_budget()`: G4 enables both helpers whenever `sync` is enabled (they are pure thread-local code) so the sync primitives budget on every target (Q10).
   - `crate::task::wake_all(wakers)` for batch wakeups (exists, not gated).
-  - a new `pub(crate) fn in_runtime() -> bool` (`current().is_some()`) for the `blocking_*` deadlock guard. G3 adds the stub, G4 the body.
+  - a new `pub(crate) fn in_runtime() -> bool` (`current().is_some()`) for the `blocking_*` deadlock guard. G4 adds the complete helper for non-wasm targets with `sync` enabled.
 - `akku::task` does not depend on `akku::sync`; `akku::sync` does not depend on `akku::net` or `akku::io`.
 - Tier 1 (macOS, Windows, Linux, iOS, Android): identical pure-Rust code on all five; no OS-specific behaviour.
 - Tier 2 (`wasm32`): everything compiles; `blocking_*` methods are `#[cfg(not(target_arch = "wasm32"))]` because a blocked thread on `wasm32-unknown-unknown` can never be woken (`meta.toml`: `wasm32 = true`).
@@ -465,7 +465,6 @@ pub mod channel {
         /// Waits for capacity and reserves one slot; the lossless way to send under
         /// cancellation (`time::timeout`, task abort).
         /// Panics on `bounded(0)` (there is no slot to reserve).
-        #[track_caller]
         pub async fn reserve(&self) -> Result<Permit<'_, T>, SendError<()>>;
         /// On `bounded(0)` always `Full(())` (or `Closed(())`).
         pub fn try_reserve(&self) -> Result<Permit<'_, T>, TrySendError<()>>;
@@ -541,7 +540,7 @@ Rendezvous (`bounded(0)`), defined exactly:
 3. **(i) A receiver is granted a claim and then dropped unpolled.** The value never left the sender slot. The claim passes to the next queued receiver (which is woken) or lapses. The sender stays queued at its position and its `send` is still pending. No buffered item appears, and `len()` still counts the value as a queued send (`len()` on `bounded(0)` counts the values of queued senders).
 4. A queued `send` cancelled before step 2 removes its slot and drops `v` (not sent). If that leaves `claims > available`, the newest claim is revoked and that receiver goes back to waiting at the head of the receiver queue (a spurious wake).
 5. `try_send` returns `Full(v)` (or `Closed(v)`) on `bounded(0)`, even while a receiver waits. A non-waiting send cannot confirm step 2, and accepting the value would create exactly the buffered item that `bounded(0)` must not have. This deliberately differs from crossbeam (`channel.rs:386`) and Go, whose receivers cannot be cancelled after they are chosen.
-6. **(ii) `reserve`, `try_reserve`, and `poll_reserve` on `bounded(0)`.** A `Permit` reserves a buffer slot, and `bounded(0)` has none. `try_reserve` returns `Full(())` (or `Closed(())`); `reserve` and `poll_reserve` panic with a message containing `"rendezvous"`. They are `#[track_caller]` and the capacity is known when the channel is built, so the misuse shows up on first use. Code that needs lossless sends under cancellation uses `bounded(1)`.
+6. **(ii) `reserve`, `try_reserve`, and `poll_reserve` on `bounded(0)`.** A `Permit` reserves a buffer slot, and `bounded(0)` has none. `try_reserve` returns `Full(())` (or `Closed(())`); `reserve` and `poll_reserve` panic with a message containing `"rendezvous"`. Only `poll_reserve` uses `#[track_caller]`. The async `reserve` checks capacity on its first poll. Code that needs lossless sends under cancellation uses `bounded(1)`.
 7. `close()` wakes queued senders with `Err(SendError(v))` (their own values back) and receivers with `Err(RecvError)` once no queued sender is left. On `bounded(0)` a send whose value is not yet taken is not delivered after close.
 
 Wake-only registrations (`poll_recv`, `poll_reserve`). These live in the handle (one per `Sender`/`Receiver` clone). They sit in a separate wake list, never in the FIFO grant queue, and never receive a claim, a reserved slot, or a message. When a message or slot becomes available that no FIFO waiter claims, every wake-only registration of that kind is woken, and on its next poll it competes like `try_recv`/`try_reserve`. A handle that stops polling therefore never holds a claim or slot that blocks others. The trade-off is no FIFO among poll-based callers and an O(k) wake for `k` registrations. The registration is removed when the handle drops or completes.
@@ -715,7 +714,7 @@ pub(crate) struct WaitKey { index: usize, id: u64 }   // stored in the future
 ### Locking discipline
 
 1. One `std::sync::Mutex` per primitive guards all of its state (counts, buffer, every `WaitList`); every check-then-register happens in one critical section, so no wakeup can be lost between "condition false" and "waker stored". This holds unchanged under a multi-threaded executor (Phase 4).
-2. **No user code under the lock**, except `Waker::clone` while registering (cheap for `Arc<impl Wake>` wakers). `broadcast` clones `T` after unlocking (values are `Arc<T>`), and `AsyncMutex` boxes its value outside the lock. Wakers are woken, replaced wakers dropped, and user values (`T`) dropped only after the guard is released. Batch wakeups use `crate::task::wake_all`, which wakes every waker even if one panics and then resumes the first panic.
+2. **No user code under the lock**, except `Waker::clone` while registering (cheap for `Arc<impl Wake>` wakers). `broadcast` clones `T` after unlocking (values are `Arc<T>`), and `AsyncMutex` boxes its value outside the lock. Wakers are woken, replaced wakers dropped, and user values (`T`) dropped only after the guard is released. Explicit broadcasts use `crate::task::wake_all`, which resumes the first panic after waking the batch. Channel transfers, semaphore hand-offs and cancellation forwarding use `wake_committed` to contain each callback panic after unlocking. A receive must return the removed message even when its sender waker panics. One-shot close wakes the sender before retiring the receiver waker.
 3. Internal mutexes ignore poisoning (`unwrap_or_else(PoisonError::into_inner)`). Every critical section leaves the state consistent before any operation that could panic.
 
 ### Cancellation-safety table
@@ -856,3 +855,11 @@ Orcha + independent Opus review, 2026-11-26 (sketches compiled on Rust 1.85.1). 
 | M3 | Server patterns | Latched shutdown via `watch::channel(false)`; connection draining via a `Sender` clone per connection + `closed()`/`recv` until `WaitGroup` exists; cancellation token added to `_dev/TODO.md`. | §G2 "Patterns", `_dev/TODO.md` |
 | M4 | Phase 4 tests | `in_runtime()` true on workers and false on `spawn_blocking` threads; a guard dropped during `Runtime::drop` does not panic. | G3 item 18 |
 | M5 | `AsyncOnceCell` re-entrancy | An `init` re-entering `get_or_init` on the same cell deadlocks; documented. | §G2 `AsyncOnceCell` |
+
+## G4 implementation notes for PR-A
+
+- Rust 1.85 warns that `#[track_caller]` has no effect on async functions. The synchronous `poll_reserve` keeps the attribute. Both reservation methods panic on rendezvous channels.
+- The private `task::in_runtime()` checks the same thread-local context as the scheduler. Blocking operations park the caller without starting another runtime.
+- The waiter slab tracks granted entries in a second linked list so a cancelled rendezvous send can revoke the newest claim in constant time. A slab can shrink only after every occupied slot is released, including granted and closed entries.
+- `AsyncMutex` reuses a private one-permit semaphore for scheduling. A separate storage mutex protects the inline or boxed value. The two locks are never held together. A guard restores the box before releasing the permit.
+- Closing a channel preserves reservations already granted. Receivers wait for outstanding permits to send or drop before reporting end of stream. When no receivers remain, discarded values are dropped outside the lock.
