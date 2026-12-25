@@ -2,10 +2,10 @@
 
 #![allow(unsafe_code)]
 
-use std::ffi::{c_int, c_uint, c_void};
+use std::ffi::{c_int, c_uint};
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::net::SocketAddr;
+
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -27,39 +27,12 @@ pub(crate) const EPOLLET: u32 = 0x8000_0000;
 pub(crate) const EFD_CLOEXEC: c_int = 0x80000;
 pub(crate) const EFD_NONBLOCK: c_int = 0x800;
 
-pub(crate) const AF_INET: c_int = 2;
-pub(crate) const AF_INET6: c_int = 10;
-pub(crate) const SOCK_STREAM: c_int = 1;
-pub(crate) const SOCK_NONBLOCK: c_int = 0x800;
-pub(crate) const SOCK_CLOEXEC: c_int = 0x80000;
-pub(crate) const EINPROGRESS: c_int = 115;
-pub(crate) const EINTR: c_int = 4;
-
 #[cfg_attr(target_arch = "x86_64", repr(packed))]
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct EpollEvent {
     pub(crate) events: u32,
     pub(crate) data: u64,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct SockAddrIn {
-    pub(crate) sin_family: u16,
-    pub(crate) sin_port: u16,
-    pub(crate) sin_addr: [u8; 4],
-    pub(crate) sin_zero: [u8; 8],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct SockAddrIn6 {
-    pub(crate) sin6_family: u16,
-    pub(crate) sin6_port: u16,
-    pub(crate) sin6_flowinfo: u32,
-    pub(crate) sin6_addr: [u8; 16],
-    pub(crate) sin6_scope_id: u32,
 }
 
 // Linux & Android x86_64 — packed: 12 bytes, no padding.
@@ -89,20 +62,6 @@ const _: () = {
     assert!(core::mem::offset_of!(EpollEvent, data) == 8);
 };
 
-const _: () = {
-    assert!(core::mem::size_of::<SockAddrIn>() == 16);
-    assert!(core::mem::offset_of!(SockAddrIn, sin_family) == 0);
-    assert!(core::mem::offset_of!(SockAddrIn, sin_port) == 2);
-    assert!(core::mem::offset_of!(SockAddrIn, sin_addr) == 4);
-
-    assert!(core::mem::size_of::<SockAddrIn6>() == 28);
-    assert!(core::mem::offset_of!(SockAddrIn6, sin6_family) == 0);
-    assert!(core::mem::offset_of!(SockAddrIn6, sin6_port) == 2);
-    assert!(core::mem::offset_of!(SockAddrIn6, sin6_flowinfo) == 4);
-    assert!(core::mem::offset_of!(SockAddrIn6, sin6_addr) == 8);
-    assert!(core::mem::offset_of!(SockAddrIn6, sin6_scope_id) == 24);
-};
-
 // SAFETY: every declaration matches the platform C ABI signature (argument and
 // return widths per DESIGN.md §Dependencies); callers uphold each function's
 // pointer and descriptor preconditions at the call site.
@@ -111,8 +70,6 @@ unsafe extern "C" {
     fn epoll_ctl(epfd: c_int, op: c_int, fd: c_int, event: *mut EpollEvent) -> c_int;
     fn epoll_wait(epfd: c_int, events: *mut EpollEvent, maxevents: c_int, timeout: c_int) -> c_int;
     fn eventfd(initval: c_uint, flags: c_int) -> c_int;
-    fn socket(domain: c_int, ty: c_int, protocol: c_int) -> c_int;
-    fn connect(sockfd: c_int, addr: *const c_void, addrlen: u32) -> c_int;
 }
 
 /// Reserved token of the `eventfd` wakeup registration.
@@ -294,68 +251,21 @@ impl Poller {
     }
 }
 
-/// Starts a non-blocking TCP connect; returns `(stream, connected_now)`.
-pub(crate) fn connect_nonblocking(addr: SocketAddr) -> io::Result<(std::net::TcpStream, bool)> {
-    let domain = match addr {
-        SocketAddr::V4(_) => AF_INET,
-        SocketAddr::V6(_) => AF_INET6,
-    };
-    // SAFETY: `socket` takes plain integer arguments and has no pointers.
-    let raw = cvt(unsafe { socket(domain, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0) })?;
-    // SAFETY: `raw` is a fresh, valid descriptor (checked `>= 0` above) that
-    // nothing else owns; `OwnedFd` takes sole ownership and closes it on error.
-    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+#[cfg(test)]
+pub(crate) fn reset_sigpipe_to_default() {
+    // POSIX `SIGPIPE = 13`, `SIG_DFL = 0` on all gated Linux/Android targets.
+    const SIGPIPE: c_int = 13;
+    const SIG_DFL: usize = 0;
 
-    let ret = match addr {
-        SocketAddr::V4(a) => {
-            let sa = SockAddrIn {
-                sin_family: AF_INET as u16,
-                sin_port: a.port().to_be(),
-                sin_addr: a.ip().octets(),
-                sin_zero: [0; 8],
-            };
-            // SAFETY: `fd` is an open socket owned above; the pointer refers to
-            // an initialized `SockAddrIn` on this stack frame, and `addrlen` is
-            // its exact size, so the kernel reads only inside it.
-            unsafe {
-                connect(
-                    fd.as_raw_fd(),
-                    (&sa as *const SockAddrIn).cast::<c_void>(),
-                    std::mem::size_of::<SockAddrIn>() as u32,
-                )
-            }
-        }
-        SocketAddr::V6(a) => {
-            let sa = SockAddrIn6 {
-                sin6_family: AF_INET6 as u16,
-                sin6_port: a.port().to_be(),
-                // Host byte order, exactly as std's `socket_addr_to_c` does,
-                // so `peer_addr()` round-trips this value unchanged.
-                sin6_flowinfo: a.flowinfo(),
-                sin6_addr: a.ip().octets(),
-                sin6_scope_id: a.scope_id(),
-            };
-            // SAFETY: `fd` is an open socket owned above; the pointer refers to
-            // an initialized `SockAddrIn6` on this stack frame, and `addrlen`
-            // is its exact size, so the kernel reads only inside it.
-            unsafe {
-                connect(
-                    fd.as_raw_fd(),
-                    (&sa as *const SockAddrIn6).cast::<c_void>(),
-                    std::mem::size_of::<SockAddrIn6>() as u32,
-                )
-            }
-        }
-    };
-    let connected = if ret == 0 {
-        true
-    } else {
-        let err = io::Error::last_os_error();
-        match err.raw_os_error() {
-            // EINTR on a non-blocking connect: the handshake continues.
-            Some(EINPROGRESS) | Some(EINTR) => false,
-            _ => return Err(err),
-        }
-    };
-    Ok((std::net::TcpStream::from(fd), connected))
+    // SAFETY: `signal(int, sighandler_t)` matches the C ABI on Linux/Android;
+    // passing `SIG_DFL` (0) restores default disposition without any function
+    // pointer callback.
+    unsafe extern "C" {
+        fn signal(sig: c_int, handler: usize) -> usize;
+    }
+
+    // SAFETY: restoring `SIG_DFL` for `SIGPIPE` has no pointer preconditions
+    // and is invoked only inside a dedicated child process spawned by the
+    // SIGPIPE probe tests.
+    let _ = unsafe { signal(SIGPIPE, SIG_DFL) };
 }

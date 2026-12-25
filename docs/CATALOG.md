@@ -42,7 +42,7 @@
 | `akku::io` | `native` | yes | - | `@LukasLow` | std::io superset with safe async AsyncRead, AsyncWrite, and AsyncBufRead traits. |
 | `akku::kv` | `native` | no | - | `@LukasLow` | Zero-dependency key-value store with durable WAL, snapshots, and prefix scans. |
 | `akku::markdown` | `native` | yes | - | `@LukasLow` | Zero-dependency CommonMark/GFM parser, AST, and XSS-safe HTML renderer. |
-| `akku::net` | `native` | no | - | `@LukasLow` | std::net superset with native async TCP listeners and streams across all Tier-1 platforms. |
+| `akku::net` | `native` | no | - | `@LukasLow` | std::net superset with async TCP, UDP, Unix domain sockets and socket options. |
 | `akku::regex` | `native` | yes | - | `@LukasLow` | Zero-dependency linear-time ReDoS-safe PikeVM/NFA regular expression engine. |
 | `akku::sse` | `native` | yes | - | `@LukasLow` | Zero-dependency WHATWG Server-Sent Events parser, encoder, and stream helpers. |
 | `akku::sync` | `native` | yes | - | `@LukasLow` | std::sync superset with safe async Mutex, Semaphore, Notify, and oneshot and MPMC channels. |

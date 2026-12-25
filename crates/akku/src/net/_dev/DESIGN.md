@@ -750,7 +750,7 @@ impl SocketOpts {
     pub fn recv_buffer_size(self, bytes: usize) -> Self;
     /// `SO_SNDBUF` in bytes (`1..=i32::MAX`).
     pub fn send_buffer_size(self, bytes: usize) -> Self;
-    /// `IP_TTL` / unicast hops (`1..=255`), set through safe std `set_ttl`.
+    /// IPv4 TTL / IPv6 unicast hops (`1..=255`).
     pub fn ttl(self, ttl: u32) -> Self;
     /// `SO_BROADCAST` (UDP only), set through safe std `set_broadcast`.
     pub fn broadcast(self, on: bool) -> Self;
@@ -932,7 +932,7 @@ impl AsyncUnixListener {
     pub fn bind_addr(addr: &UnixSocketAddr) -> io::Result<Self>;
     pub async fn accept(&self) -> io::Result<(AsyncUnixStream, UnixSocketAddr)>;
     pub fn poll_accept(&self, cx: &mut Context<'_>) -> Poll<io::Result<(AsyncUnixStream, UnixSocketAddr)>>;
-    /// Unlink-on-drop starts disabled for adopted sockets. Modifies the caller's
+    /// Adopted sockets cannot enable unlink-on-drop. Modifies the caller's
     /// socket (non-blocking; Darwin `SO_NOSIGPIPE`; decision Q8).
     #[cfg(unix)]
     pub fn from_std(listener: std::os::unix::net::UnixListener) -> io::Result<Self>;
@@ -1042,7 +1042,7 @@ The module rustdoc overview table gets these rows: "Async UDP", "Async Unix stre
 - **No zero-length shortcut.** The Phase 1 guard that returns `Ok(0)` for `&[]` / `&mut []` applies to byte streams only. For datagram sockets, `send(&[])` sends an empty datagram, and `Ok(0)` from `recv` or `recv_from` never means EOF. `recv(&mut [])` passes the OS result through, which differs per OS (decision Q9):
   - Linux/Android: `Ok(0)`, and one datagram is consumed (empty or not).
   - Windows: an empty datagram gives `Ok(0)`; a non-empty one gives `Err` with `raw_os_error() == Some(10040)` (`WSAEMSGSIZE`), and the datagram is discarded.
-  - Darwin: GUESS `Ok(0)` with the datagram consumed, as on Linux. Tests 2 and 25 pin it.
+  - Darwin: `Ok(0)` leaves a non-empty UDP datagram queued. Test 2 verifies both subsequent receives.
 - **Truncated datagrams follow std and the OS, with no normalization.** On Linux, Android, macOS, and iOS, a datagram longer than the buffer fills the buffer, returns `Ok(buf.len())`, and the rest is discarded. On Windows, the buffer is filled, the call returns `Err` with `raw_os_error() == Some(10040)` (`WSAEMSGSIZE`), and the rest is discarded. std returns that error unchanged, and tokio documents the same behaviour (`tokio/src/net/udp.rs:1530-1534`). In both cases the next receive gets the next datagram. The reactor keeps readiness on that error, and the level-triggered `WSAPoll` re-arms. The docs recommend 65,536-byte buffers. See open question 9.
 - **`peek`/`peek_from` (UDP only)** return the next datagram without consuming it. They do not clear readiness on success, so a `recv` after a `peek` never waits for a new edge. The same truncation rules apply. On Windows, peeking an oversized datagram also returns `WSAEMSGSIZE`, but the datagram stays queued.
 - **Connected UDP.** `connect` fixes the default peer, and the OS then drops datagrams from other sources. `send`/`recv` require a prior `connect` (otherwise `NotConnected`, or the OS's `EDESTADDRREQ`). On Linux and Darwin, an ICMP port-unreachable makes the next `send`/`recv` on a connected socket fail with `ConnectionRefused`. On Windows this report is turned off (P2.4.4), so a connected socket just keeps waiting there. Tests accept both outcomes, and the rustdoc says that the refused report is best-effort. `send_to` to another address on a connected socket is passed through to the OS. GUESS: Linux and Windows accept it, and Darwin returns `EISCONN`.
@@ -1086,15 +1086,15 @@ The module rustdoc overview table gets these rows: "Async UDP", "Async Unix stre
 
 The default is **on** for sockets that akku binds to a pathname (`bind`, `bind_addr`). This follows Go, which unlinks only listeners it created (`golang/go@d695060f` `src/net/unixsock_posix.go:190-196,207-216,230`), and it removes the most common footgun, a stale file that makes the next start fail with `EADDRINUSE`. std and tokio never unlink. The rules:
 
-1. At bind time, akku stores `std::path::absolute(path)` (stable since 1.79), so a later `chdir` cannot redirect the unlink. Right after `bind`, it also stores the file identity from `std::fs::symlink_metadata`. All of this is safe std:
+1. At bind time, akku stores `std::path::absolute(path)` (stable since 1.79), so a later `chdir` cannot redirect the unlink. Right after `bind`, it also stores the file identity:
    - Unix: `(dev, ino)` from `std::os::unix::fs::MetadataExt`.
-   - Windows: `std::os::windows::fs::MetadataExt::creation_time()`, plus the requirement that `file_attributes()` contains `FILE_ATTRIBUTE_REPARSE_POINT` (`0x400`). The AF_UNIX socket file is an NTFS reparse point.
-2. On `Drop`, the order is **deregister, unlink, close**. Unlinking before close is Go's order (decision Q4): a new server may bind the path the moment the old socket closes, and its file must never be deleted. akku looks up `symlink_metadata(path)`. It calls `std::fs::remove_file` only if the entry still matches the recorded identity, and it ignores errors:
+   - Windows: require a non-symlink reparse point. NTFS tunneling can preserve creation time across replacement. Open the entry itself via `OpenOptions` (`CreateFileW`, access zero, `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS`) and read the volume serial number and 64-bit file index with `GetFileInformationByHandle`. The temporary `File` closes the handle on all paths.
+2. On `Drop`, the order is **deregister, unlink, close**. Unlinking before close is Go's order (decision Q4): a new server may bind the path the moment the old socket closes, and its file must never be deleted. akku repeats the identity lookup. It calls `std::fs::remove_file` only if the entry still matches the recorded identity, and it ignores errors:
    - Unix: `FileTypeExt::is_socket` and the same `(dev, ino)`.
-   - Windows: still a reparse point with the same `creation_time`.
+   - Windows: still a reparse point with the same volume serial number and file index.
 
-   A path that another process has since replaced or rebound is never deleted. The window between the check and the removal is a documented TOCTOU of microseconds.
-3. Abstract and unnamed addresses are never unlinked. `from_std` starts with unlink off, because akku does not know who owns the file. `set_unlink_on_drop(true)` on such a socket records the identity at that point.
+   A detected replacement is left in place. Identity checks and removal are separate operations, so callers must use a trusted directory.
+3. Abstract and unnamed addresses are never unlinked. Adopted sockets cannot enable unlink-on-drop (`InvalidInput`). Their saved address may already name a replacement, and the socket descriptor's identity does not portably identify the filesystem entry. Only akku's own bind records a cleanup identity.
 4. `into_std` (Unix only) disarms the unlink. Unlinking also happens if a panic unwinds through the owner (the drop runs), but not on `process::exit` or abort.
 5. `bind` never deletes an existing file. Removing a stale file is left to the caller, and the documented pattern is "connect → `ConnectionRefused` → `remove_file` → `bind`".
 
@@ -1105,13 +1105,13 @@ See open question 4.
 - `bind_with`/`connect_with` validate every option first, without touching any socket, and return `InvalidInput` for:
   - out-of-range values: keepalive idle or interval outside `1 s..=32_767 s` (Linux `MAX_TCP_KEEPIDLE`/`MAX_TCP_KEEPINTVL`, applied on every OS for uniform behaviour), retries outside `1..=127` (Linux `MAX_TCP_KEEPCNT`), buffer sizes outside `1..=i32::MAX`, and TTL outside `1..=255`;
   - options that do not apply to the protocol: `nodelay`/`keepalive`/`zero_linger`/`backlog` on UDP, `broadcast` on TCP, and `backlog` on `connect_with`. Failing loudly is chosen over silently ignoring them (open question 15).
-- Per resolved address: `socket()` (non-inheritable: `SOCK_CLOEXEC`, Darwin `FD_CLOEXEC`, Windows `WSA_FLAG_NO_HANDLE_INHERIT`), then pre-bind options via FFI (`SO_REUSEADDR`, `SO_REUSEPORT`, `IPV6_V6ONLY` for V6 only, `SO_RCVBUF`, `SO_SNDBUF`), then options that also work through std after the fd is wrapped (`set_ttl`, `set_nodelay`, `set_broadcast`), then keepalive and linger via FFI, then `bind` and, for listeners, `listen(backlog)` or, for streams, the non-blocking `connect`. The first address that succeeds wins, and otherwise the last error is returned (std `each_addr` semantics).
+- Per resolved address: `socket()` (non-inheritable: `SOCK_CLOEXEC`, Darwin `FD_CLOEXEC`, Windows `WSA_FLAG_NO_HANDLE_INHERIT`), then pre-bind options via FFI (`SO_REUSEADDR`, `SO_REUSEPORT`, `IPV6_V6ONLY` for IPv6 UDP and outgoing TCP, `SO_RCVBUF`, `SO_SNDBUF`), then options that also work through std after the fd is wrapped (`set_only_v6` on the still-unbound TCP listener, IPv4 `set_ttl`, `set_nodelay`, `set_broadcast`), then keepalive and linger via FFI, then `bind` and, for listeners, `listen(backlog)` or, for streams, the non-blocking `connect`. The first address that succeeds wins, and otherwise the last error is returned (std `each_addr` semantics).
 - **How listener options reach accepted streams (decision Q15).**
   - Re-applied explicitly to every accepted stream: `nodelay`, `keepalive` (all fields), `zero_linger`, and, on Darwin, `SO_NOSIGPIPE`. Linux inherits these, but Darwin inheritance is a GUESS, so akku does not rely on it.
   - Inherited, never re-applied: `recv_buffer_size` and `send_buffer_size`. They must be set before `listen` to affect window scaling, and setting them again after the handshake changes nothing useful.
-  - `ttl` is inherited on Linux, Darwin, and Windows; std's `set_ttl` on the listener sets `IP_TTL` on the listening socket, and accepted sockets copy it. GUESS on Darwin, which test 35 pins. If test 35 shows Darwin does not inherit it, `ttl` moves to the re-applied list.
+  - When configured by the builder or setter, accept reads the current listener TTL and applies it to the stream. IPv4 uses std, while IPv6 uses `IPV6_UNICAST_HOPS` because Rust 1.85 only exposes `IP_TTL`.
 - **Accept-path failures (missing item a).** If re-applying an option to an accepted socket fails, akku closes that connection and keeps accepting. Examples: `EINVAL` on macOS when the peer already reset the socket, for `TCP_NODELAY`, `SO_KEEPALIVE`, `SO_LINGER`, or `SO_NOSIGPIPE`. `poll_accept` **never** returns that error: it drops the socket, spends one budget unit, and continues with the next queued connection, or waits. A rate-limited `log` line is deferred until `akku::log` integration exists. Test 35b covers this where it is feasible.
-- Getters read back what the OS reports. Linux doubles `SO_RCVBUF`/`SO_SNDBUF` and caps them at `rmem_max`/`wmem_max`; Darwin returns `ENOBUFS` above `kern.ipc.maxsockbuf` (8 MiB on the dev host). These are passed through.
+- Getters read back what the OS reports. Linux doubles `SO_RCVBUF`/`SO_SNDBUF` and caps them at `rmem_max`/`wmem_max`; Darwin can clamp an oversized request to `kern.ipc.maxsockbuf` or return `ENOBUFS` (for example, when already at the cap). See [XNU `sbreserve`](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/uipc_socket2.c). These are passed through.
 
 ### P2.4 Platform behaviour and syscall table
 
@@ -1119,7 +1119,7 @@ See open question 4.
 
 | Operation | Linux / Android | macOS / iOS | Windows |
 |---|---|---|---|
-| UDP `bind`, `connect`, `send*`, `recv*`, `peek*`, multicast, broadcast, TTL | safe `std::net::UdpSocket` | safe std | safe std |
+| UDP `bind`, `connect`, `send*`, `recv*`, `peek*`, multicast, broadcast, IPv4 TTL | safe `std::net::UdpSocket` | safe std | safe std |
 | UDP: disable ICMP reset reporting | — | — | `WSAIoctl(SIO_UDP_CONNRESET, FALSE)` + `WSAIoctl(SIO_UDP_NETRESET, FALSE)` |
 | TCP `peek` | safe std `TcpStream::peek` | safe std | safe std |
 | Unix listener `bind` | safe std `UnixListener` | safe std | `WSASocketW(AF_UNIX)` + `bind` + `listen` (existing `sock_win.rs` sites, `RawSockAddr::Unix`) |
@@ -1130,13 +1130,13 @@ See open question 4.
 | Unix stream `write` | `send(MSG_NOSIGNAL)` (FFI) | safe std `write` + `SO_NOSIGPIPE` at registration | safe std (`TcpStream` carrier; no `SIGPIPE` on Windows) |
 | Unix stream `pair` | safe std | safe std | — (`#[cfg(unix)]`, no `socketpair`) |
 | Unix datagram (all) | safe std `UnixDatagram`; connected `send` via `send(MSG_NOSIGNAL)` | safe std | — (`#[cfg(unix)]`, no `SOCK_DGRAM`) |
-| Unlink-on-drop | safe `std::fs` (`dev`/`ino`) | safe `std::fs` (`dev`/`ino`) | safe `std::fs` (reparse point + `creation_time`) |
+| Unlink-on-drop | safe `std::fs` (`dev`/`ino`) | safe `std::fs` (`dev`/`ino`) | `GetFileInformationByHandle` (volume serial number and file index) |
 | `SocketOpts` socket creation | `socket(.. \| SOCK_NONBLOCK \| SOCK_CLOEXEC)` (FFI) | `socket` + `fcntl(F_SETFD)` + `SO_NOSIGPIPE` (FFI) | `WSASocketW(.., WSA_FLAG_OVERLAPPED \| WSA_FLAG_NO_HANDLE_INHERIT)` (+ `SetHandleInformation` fallback) |
-| `SO_REUSEADDR`, `SO_REUSEPORT`, `IPV6_V6ONLY`, `SO_RCVBUF`, `SO_SNDBUF`, `SO_KEEPALIVE`, `SO_LINGER` | `setsockopt`/`getsockopt` | `setsockopt`/`getsockopt` (`SO_LINGER_SEC`) | `setsockopt`/`getsockopt` (`SO_REUSEPORT` absent) |
+| `SO_REUSEADDR`, `SO_REUSEPORT`, `IPV6_V6ONLY` (UDP and outgoing TCP), `IPV6_UNICAST_HOPS`, `SO_RCVBUF`, `SO_SNDBUF`, `SO_KEEPALIVE`, `SO_LINGER` | `setsockopt`/`getsockopt` | `setsockopt`/`getsockopt` (`SO_LINGER_SEC`) | `setsockopt`/`getsockopt` (`SO_REUSEPORT` absent) |
 | Keepalive idle / interval / retries | `TCP_KEEPIDLE` / `TCP_KEEPINTVL` / `TCP_KEEPCNT` | `TCP_KEEPALIVE` / `TCP_KEEPINTVL` / `TCP_KEEPCNT` | `WSAIoctl(SIO_KEEPALIVE_VALS)` (ms) + `setsockopt(TCP_KEEPCNT)` (Windows 10 1703+) |
 | `bind`, `listen` for `bind_with` | FFI | FFI | FFI |
 | Non-blocking TCP connect (Phase 1, consolidated, open question 10) | FFI | FFI | FFI |
-| `nodelay`, `ttl`, `broadcast` in `SocketOpts` | safe std on the wrapped fd | safe std | safe std |
+| `nodelay`, IPv4 `ttl`, `broadcast` in `SocketOpts` | safe std on the wrapped fd | safe std | safe std |
 
 #### P2.4.2 Constants (verified against `rust-lang/libc@1e106cd95539f5faf40687bc9c380b1185d52715`, `windows-sys 0.61.2`, and std `windows_sys.rs` at `rust-lang/rust@bc9132daa5c0be572ebb81304f6039d947298e67`)
 
@@ -1347,7 +1347,7 @@ The fallback (`net/sys/fallback.rs`) gains safe `sock` stubs returning `ErrorKin
 | Windows UDP ICMP resets | disabled | `SIO_UDP_CONNRESET`/`SIO_UDP_NETRESET` |
 | Linux multicast memberships | OS `igmp_max_memberships` (default 20) | passed through |
 | Unix listener backlog full (client) | fails at once (`EAGAIN`/`ECONNREFUSED`), never blocks the runtime | non-blocking connect |
-| Unlink-on-drop | removes only the same socket file (Unix `(dev, ino)`, Windows reparse point + `creation_time`), before close | identity check |
+| Unlink-on-drop | removes only the same socket file (Unix `(dev, ino)`, Windows reparse point + volume serial number and file index), before close | identity check |
 | Accept-path option failure | drops that one connection, keeps accepting | never surfaced from `accept` (missing item a) |
 
 ### P2.8 Test plan (adversarial, G3)
@@ -1366,7 +1366,7 @@ All tests run on `smd` (musl), `ubuntu-latest`, `macos-latest`, and `windows-lat
 2. Zero-length datagrams (per OS, decision Q9). `send_to(&[])` arrives as `Ok((0, sender))` on every OS, is not EOF, and the next datagram still arrives. `recv(&mut [])` on a **non-empty** datagram behaves per OS:
    - Linux/Android: `Ok(0)`, and the datagram is consumed (the next `recv` gets the following one).
    - Windows: `Err` with `raw_os_error() == Some(10040)`, and the datagram is discarded.
-   - Darwin: GUESS `Ok(0)` with the datagram consumed; the test records the actual behaviour and the rustdoc is fixed to match.
+   - Darwin: `Ok(0)` leaves the datagram queued for the next receive with a non-empty buffer.
 3. Truncation: send 1,000 bytes, receive into 10 bytes. Unix: `Ok(10)` with the correct prefix. Windows: `Err` with `raw_os_error() == Some(10040)` and the prefix filled. On every OS, the following `recv` returns the next datagram, and nothing hangs.
 4. `peek` and `peek_from` do not consume; the following `recv` returns the same bytes without waiting; `peek` followed by an awaited `recv` does not hang (edge-triggered readiness is kept).
 5. Connected filtering: after `connect(A)`, a datagram from B is never returned by `recv`.
@@ -1403,14 +1403,14 @@ All tests run on `smd` (musl), `ubuntu-latest`, `macos-latest`, and `windows-lat
 **Windows AF_UNIX streams (`#[cfg(windows)]`, after the G3 step 1 probe)**
 W1. Echo: `AsyncUnixListener::bind` on a temporary path, `AsyncUnixStream::connect`, round trip with `write_all`/`read_exact`, then `split` and `into_split`. `local_addr().as_pathname()` equals the bound path, and the accepted stream's `peer_addr().is_unnamed()`.
 W2. Half-close: the client `shutdown()`s its write side, the server reads to EOF (`Ok(0)`), and then the server writes a reply that the client reads in full. Dropping `AsyncUnixOwnedWriteHalf` gives the peer EOF.
-W3. Unlink-on-drop: drop removes the reparse-point file; `set_unlink_on_drop(false)` keeps it; a replaced path (different `creation_time`) is not removed; binding over an existing file is `AddrInUse` and never deletes it.
+W3. Unlink-on-drop: drop removes the reparse-point file; `set_unlink_on_drop(false)` keeps it; a replaced path (different file index, even with the same creation time) is not removed; binding over an existing file is `AddrInUse` and never deletes it.
 W4. Full backlog: a listener that never accepts, plus clients connecting in a loop. Each connect must finish (`Ok` while the backlog has room, then an `Err`) within the watchdog time, and never block the runtime. A sibling task keeps running. The exact error is recorded (GUESS: `WSAECONNREFUSED`).
 W5. Path validation: 107 UTF-8 bytes succeed, 108 bytes, a NUL byte, an empty path, and non-UTF-8 input (`OsString` from unpaired UTF-16) are `InvalidInput`; no socket is created.
 W6. A 4 MiB `write_all` arrives byte-exact (no lost `POLLWRNORM` wakeup), and an idle connected pair parks without spinning `WSAPoll`.
 
 **Unix datagrams**
 24. `bind`, `unbound`, and `pair`; `send_to` a path; `recv_from` from an unbound sender is unnamed; `connect` + `send`/`recv`.
-25. Zero-length and truncated datagrams (per OS, decision Q9). `send(&[])` arrives as `Ok(0)`. `recv(&mut [])` on a non-empty datagram: Linux/Android `Ok(0)` with the datagram consumed; Darwin GUESS, same as Linux and recorded by the test. Truncation follows the Unix semantics of test 3.
+25. Zero-length and truncated datagrams (per OS, decision Q9). `send(&[])` arrives as `Ok(0)`. `recv(&mut [])` on a non-empty datagram: Linux/Android `Ok(0)` with the datagram consumed; Darwin also consumes the Unix domain datagram, unlike UDP. Truncation follows the Unix semantics of test 3.
 26. Datagrams above 2,048 bytes give `EMSGSIZE` on macOS and are delivered on Linux.
 27. Connected send after the peer was dropped is an `Err` (`ConnectionRefused` or `NotConnected`) and never a SIGPIPE (child probe). The test also records whether Linux `unix_dgram` raises `SIGPIPE` without `MSG_NOSIGNAL` (GUESS: never; decision Q7). `MSG_NOSIGNAL` stays in either case.
 28. Receiver-full backpressure (missing item b). Darwin: an unconnected `send_to` returns `Err` (`ENOBUFS`) at once. Linux: an unconnected `send_to` to a full receiver either finishes after the receiver drains or, if the edge never comes, the G4 rule from P2.3.1 applies, and the call returns `Err(WouldBlock)` instead of waiting. Linux connected `send` finishes after the drain. Nothing hangs past the watchdog.
@@ -1429,7 +1429,7 @@ W6. A 4 MiB `write_all` arrives byte-exact (no lost `POLLWRNORM` wakeup), and an
 36. `zero_linger`: after the stream drops, the peer's read returns `ConnectionReset`, not `Ok(0)`.
 37. Range validation: idle 0 s or 32,768 s, retries 0 or 128, buffer size 0 or `i32::MAX as usize + 1`, TTL 0 or 256 are all `InvalidInput`, and no socket is created. `backlog(u32::MAX)` works.
 38. Options that do not apply: UDP with `nodelay`, TCP with `broadcast`, and `connect_with` with `backlog` are `InvalidInput`.
-39. Buffer sizes: 64 KiB reads back as at least 64 KiB (Linux doubles it); a size above `kern.ipc.maxsockbuf` on macOS is an `Err`, never a panic.
+39. Buffer sizes: 64 KiB reads back as at least 64 KiB (Linux doubles it); on macOS, both setter and builder must report `ENOBUFS` or read back a capped size for `i32::MAX`.
 40. `connect_with` falls back across addresses: a closed IPv6 address followed by an open IPv4 address connects.
 41. Windows UDP `reuse_address(true)`: two sockets share one multicast port; Unix uses `reuse_address` + `reuse_port`.
 
@@ -1500,18 +1500,18 @@ Decided by **Orcha + independent Opus review, 2026-11-26** (the human delegated 
 | Q1 | `AsyncTcpBuilder` | Accepted: dropped; `SocketOpts` + `bind_with`/`connect_with`. | P2.2.1, P2.5.1 |
 | Q2 | Windows AF_UNIX | **Changed (hard rule 11):** Windows AF_UNIX streams ship in this PR, not as Phase 2b. `#[cfg(any(unix, windows))]` gates `AsyncUnixListener`, `AsyncUnixStream` (stream subset) with the four halves, and `UnixSocketAddr` (pathname and unnamed). `#[cfg(unix)]` gates `AsyncUnixDatagram`, `pair()`, `from_std`/`into_std`, and the `AsFd` impls (the OS lacks them, as with `reuse_port`). Abstract names stay Linux/Android only. Windows reuses the existing `sock_win.rs` sites: `WSASocketW(AF_UNIX)`, `bind`, `listen`, `connect` via `RawSockAddr::Unix`, and `OwnedSocket` adoption. `read`/`write`/`shutdown`/`set_nonblocking`/`take_error` go through an internal `std::net::TcpStream::from(OwnedSocket)` (safe). Only `accept`, `getsockname`, and `getpeername` are new (3 sites); there is no third allowlist file. **G3 step 1 is a `WSAPoll` + AF_UNIX probe on `windows-latest`; if it fails, stop and report to Orcha, and the human decides an exception.** Windows tests: echo, half-close, unlink, backlog full. | P2.1, P2.2.3, P2.3.2–P2.3.4, P2.4.1, P2.4.4, P2.4.5, P2.8 (G3 step 1, W1–W6), P2.10 |
 | Q3 | `UnixSocketAddr` | Accepted, with a change: the `From<std::os::unix::net::SocketAddr>` impls (both directions) are `#[cfg(unix)]`. On Windows the type owns its path bytes, and `as_pathname() -> Option<&Path>` still works. | P2.2.3, P2.5.7 |
-| Q4 | Unlink-on-drop | Accepted, with a change: unlink **before** close (Go order), with the same identity check. Windows identity uses safe std: `FILE_ATTRIBUTE_REPARSE_POINT` plus `MetadataExt::creation_time`. | P2.3.4, P2.8 tests 17, 23b, W3 |
+| Q4 | Unlink-on-drop | Accepted, with a change: unlink **before** close (Go order), with the same identity check. Windows checks the reparse point, volume serial number and file index. | P2.3.4, P2.8 tests 17, 23b, W3 |
 | Q5 | Credentials and fd passing | Accepted: out of scope. `peer_cred` is the first item of a future Phase 2c in TODO. | P2.1, `_dev/TODO.md` |
 | Q6 | Unix `peek` | Accepted: deferred. | P2.1, `_dev/TODO.md` |
 | Q7 | SIGPIPE hardening | Accepted as **mandatory**: Android JNI `cdylib`s and iOS `staticlib`s never run Rust's startup `SIGPIPE` ignore. Linux `unix_dgram` sends may not raise `SIGPIPE` at all (GUESS, pinned by test 27). The SIGPIPE child probe keeps its test-only `signal()`. The test-only `fcntl(F_GETFD)` CLOEXEC check is replaced by a safe check (a `Command` child testing `/dev/fd/N`; `/proc/self/fdinfo` on Linux). On Darwin, `SO_NOSIGPIPE` is also asserted via the production `getsockopt` on accepted, `pair`, and `from_std` sockets. | P2.3.2, P2.4.3, P2.8 tests 20, 21, 27 |
 | Q8 | Windows UDP ICMP resets | Accepted. The docs state that `from_std` modifies the user's socket (non-blocking mode, Windows ICMP-reset ioctls, Darwin `SO_NOSIGPIPE`). | P2.2.2, P2.2.3 |
-| Q9 | Truncation semantics | Accepted (pass-through). Tests 2 and 25 get per-OS zero-length expectations: Windows `recv(&mut [])` on a non-empty datagram gives `Err(10040)`; Darwin is a GUESS. | P2.3.1, P2.8 tests 2, 25 |
+| Q9 | Truncation semantics | Accepted (pass-through). Tests 2 and 25 get per-OS zero-length expectations: Windows `recv(&mut [])` on a non-empty datagram gives `Err(10040)`; Darwin leaves the UDP datagram queued but consumes the Unix domain datagram. | P2.3.1, P2.8 tests 2, 25 |
 | Q10 | Consolidate Phase 1 connect into `sock_*` | Accepted, as **its own first G4 step**: move `connect_nonblocking`, `SockAddrIn{,6}`, `WSASocketW`, and `SetHandleInformation` into `sock_unix.rs`/`sock_win.rs` with no behaviour change, and get the full Phase 1 test suite green on all CI OSes before any Phase 2 code lands. | P2.4.5; G4 order below |
 | Q11 | `reuse_port` / Windows `reuse_address` | Accepted. Test 31 is OS-specific: on Linux/Android both sockets accept; on Darwin only both binds succeeding is asserted (no load-balancing). | P2.5.4, P2.8 test 31 |
 | Q12 | Zero linger only | Accepted. | P2.2.1, P2.5.3 |
 | Q13 | No blocking Unix re-exports | Accepted. | P2.5.8 |
 | Q14 | Unix connect with a full backlog | Accepted, with the rule written down: on Linux, `EAGAIN` from an AF_UNIX `connect` is returned directly and never enters `poll_io`/`try_io`. The rustdoc says `WouldBlock` means "backlog full". | P2.2.3, P2.3.2, P2.8 test 19 |
-| Q15 | Inapplicable options fail loudly | Accepted. The design states how each listener option reaches accepted streams: `nodelay`/`keepalive`/`zero_linger`/`SO_NOSIGPIPE` are re-applied; buffer sizes and `ttl` are inherited (Darwin `ttl` is a GUESS that test 35 pins). | P2.3.5, P2.8 test 35 |
+| Q15 | Inapplicable options fail loudly | Accepted. The design states how each listener option reaches accepted streams: `nodelay`/`keepalive`/`zero_linger`/`SO_NOSIGPIPE` are re-applied; buffer sizes are inherited and explicitly configured TTL is copied from the live listener. | P2.3.5, P2.8 test 35 |
 
 Missing items added:
 
