@@ -1,445 +1,132 @@
-# Akku — Konzeptpapier
+# akku — Concept
 
-Stand: 2026-10-25  
-Repo/Workspace: `akku`  
-Produkt/Crate: `akku`
+Status: 2026-11-24  
+Repo/workspace: `akku`  
+Product/crate: `akku`
+
+Agent and maintainer rules live in [`AGENTS.md`](AGENTS.md); this document explains the product idea behind them.
 
 ## 1. Vision
 
-Akku ist ein **Batterieset für Rust**, kein Ersatz für die Rust-Stdlib.
+akku is an **expansive standard library next to `std`** for Rust.
 
-Ein neues Projekt soll mit genau einer Abhängigkeit beginnen können:
+The target feeling:
+
+> I start a real Rust project, my dependencies are `akku` and `std`, and everything I need for web, CLI, data formats, systems, media, or concurrency is there, consistent and pleasant.
 
 ```toml
 [dependencies]
-akku = { version = "0.1", features = ["http", "json"] }
+akku = "0.0.1"
 ```
 
-Zielgefühl:
+### Long-term goal: zero external dependencies
 
-> Ich starte ein Projekt, meine Abhängigkeiten sind `akku` und `std` — und alles, was ich für einen normalen Dienst brauche, ist da, konsistent und angenehm.
+akku's ultimate goal is **zero external dependencies**:
 
-Akku soll **nicht** an beiden Enden des Spektrums leben:
+- External crates (`adapter`) are only a **temporary speedup** to make akku usable early (as `axum`/`tokio` are today in `akku::http`).
+- Behind the same stable akku API, adapters are replaced step by step with **own code (`native`)** or **license-clean, slimmed-down forks (`fork`)**, with no breaking change for users.
+- Security-critical cores (`crypto`, `tls`) get extra care: audited forks (MIT/Apache-2.0/BSD/ISC/MPL-2.0 with clean attribution) or pinned adapters until a fully audited state exists, never a quick rewrite.
 
-- **nicht** „100 % null externe Dependencies“ als Dogma,
-- **nicht** „ein Mega-Crate, das nur fremde APIs durchreicht“.
+## 2. Non-goals
 
-Sondern: eine kuratierte, stabile, gut benennbare Oberfläche über bewusst ausgewählten Implementierungen. Weniger Dependencies sind besser, aber Sicherheit und Wartbarkeit schlagen Dependency-Purismus.
+- akku builds on `std` and extends it; it does not replace Rust's `core`/`alloc`/`std`.
+- akku avoids crate sprawl (no 20+ internal or 300 external crates): there is **one library crate, `akku`**.
+- The public contract is akku's own API, never a 1:1 re-export of foreign APIs (`axum`, `serde`, `tokio`).
+- crates.io gets real crates only, never placeholders.
+- Forks contain no GPL/AGPL code (akku is MPL-2.0).
 
-## 2. Nicht-Ziele
-
-- Keine vollständige Rust-Stdlib ersetzen.
-- Kein eigener TLS-, Crypto-, HTTP/2/3- oder QUIC-Stack im ersten Schritt.
-- Keine 300 Domain-Crates, die später Namen blockieren.
-- Keine reine 1:1-Weiterleitung von axum/serde/tokio.
-- Keine Platzhalter-Crates auf crates.io, nur um Namen zu sichern.
-- Kein Git-Subtree als primärer Distributionsweg.
-
-## 3. Produktform
-
-### Ein Crate nach außen
-
-`akku` ist die einzige Dependency für Nutzer. Alle Domänen sind Module und Features:
+## 3. Product shape: one library crate
 
 ```text
-akku::core      Bytes, ASCII, Endian, Fehler
-akku::http      Server, Router, Request/Response
-akku::json      JSON-Werte, Serialisierung
-akku::xml       XML
-akku::time      Zeit und Dauer
-akku::units     Einheiten
-akku::math      Mathematik
-akku::tls       TLS-Adapter
-```
-
-### Die Crates
-
-```text
-akku/                 # Repo/Workspace, kein Crate-Name
+akku/
   crates/
-    akku/                 # die eine Dependency
-    akku-drive/           # proc-macro = true
-    akku-cli/             # Scaffolder, v0.0.1 enthalten
+    akku/        # the one library crate (all modules live under src/)
+    akku-drive/  # proc-macro = true (required by Rust; re-exported by akku)
+    akku-cli/    # optional binary: `akku new <name>`, `akku catalog gen`
 ```
 
-- `akku-drive` ist unvermeidbar: Rust erlaubt Proc-Macros nur in einer eigenen
-  `proc-macro = true`-Crate.
-- `akku` re-exportiert die Makros, sodass Nutzer nur `akku` sehen.
-- `akku-cli` ist ein kleiner Scaffolder (`akku new`) und bereits in v0.0.1
-  enthalten.
-
-`akku` ist der Repo-/Workspace-Name, `akku` das Produkt. Damit gibt es nur
-zwei frühe Crate-Namen statt 300.
-
-## 4. Feature-Modell
-
-Cargo hat kein hartes Feature-Limit. Praktisch sind **8–12 Domänen-Features**
-sinnvoll; nicht ein Feature pro Funktion.
-
-```toml
-[features]
-default = []                    # core + std, keine schweren Deps
-http    = ["dep:axum", "dep:tokio"]
-http-native = []                # eigener HTTP/1.1-Kern, später
-json    = ["dep:serde", "dep:serde_json"]
-xml     = ["dep:quick-xml"]
-time    = ["dep:time"]
-units   = []                    # eigener Code
-math    = []                    # eigener Code
-tls     = ["dep:rustls"]
-full    = ["http", "json", "xml", "time", "units", "math", "tls"]
-```
-
-Regeln:
-
-- `default = []`; schwere Domänen sind opt-in.
-- `full` ist eine Bequemlichkeits-Meta-Feature, kein Default.
-- `dep:`-Syntax verwenden, damit optionale Dependencies nicht als implizite
-  Features erscheinen.
-- Features sind additiv und werden im gesamten Dependency-Graph vereinigt.
-- CI testet: `--no-default-features`, Default, jedes Einzelfeature, `full`.
-  Nicht den vollständigen Powerset.
-- `cargo tree -e features -p akku` ist die Kontrolle, nicht die Cargo.toml.
-
-### Was landet im Binary?
-
-Cargo baut jede aktivierte Crate im Dependency-Graph, auch wenn nur eine
-Funktion daraus verwendet wird. Der Linker/LTO entfernt ungenutzten Code aus dem
-fertigen Binary, aber die Compile-Zeit bleibt. Deshalb:
-
-- `akku::json` ohne Feature `http` baut kein axum/tokio.
-- `akku::http` baut axum/tokio nur, wenn das Feature aktiviert ist.
-- Ein großer Feature-Default würde dieses Ziel zerstören.
-
-## 5. Dependency-Politik
-
-### Kern
-
-`akku::core`, `akku::units`, `akku::math` und die kleinen Basismodule sollen
-ohne externe Crates auskommen. Sie dürfen `core`, `alloc` und `std` nutzen.
-
-### Adapter
-
-Wo eine eigene Implementierung unverhältnismäßig oder sicherheitskritisch wäre,
-wird bewusst delegiert:
-
-| Domäne | Strategie |
-|---|---|
-| TLS | `rustls` (oder eine andere geprüfte Implementierung), nie selbst |
-| Crypto | geprüfte Crates, nie selbst |
-| HTTP/1.1 | zuerst axum, später optional eigener Kern |
-| HTTP/2/3, QUIC | nicht im v0-Ziel |
-| JSON | `serde_json` hinter einer kleinen API |
-| XML | `quick-xml` hinter einer kleinen API |
-| Zeit | `time` oder eigener kleiner Kern; Entscheidung offen |
-
-### Versionen und Audit
-
-- Direkte Dependencies werden **exakt gepinnt**: `axum = "=0.8.9"`, nicht
-  `"0.8"`.
-- `cargo deny`, `cargo audit`, `cargo vet` und `cargo tree` laufen in CI.
-- Kleine Crates werden gelesen. Bei tokio/hyper/axum ist ein kompletter
-  Zeilen-Audit unrealistisch; stattdessen: etablierte Crates, exakte Pins,
-  Advisory-Checks und eigene Wrapper klein halten.
-- Sicherheitskritische Kerne werden nicht aus Prestige selbst gebaut.
-
-## 6. API-Prinzipien
-
-1. **User-first.** Erst den Code schreiben, den man als Nutzer haben will; dann
-   die Implementierung.
-2. **Ein offensichtlicher Weg.** Kein Trait-Labyrinth für den Normalfall.
-3. **Escape-Hatch.** Wer die volle axum-/serde-API braucht, bekommt sie über
-   `akku::http::raw()` bzw. `akku::json::raw()`.
-4. **Makros sind Zucker, keine Voraussetzung.** Die manuelle API muss ohne
-   Makros angenehm sein.
-5. **Fehler vereinheitlichen.** Ein `akku::Result<T>` und ein
-   `akku::Error`, das Kontext und Quelle erhält.
-6. **Defaults sicher und performant.** Kein optionales Sicherheitsfeature.
-7. **Namen stabil halten.** Feature-Namen und öffentliche Typen sind API.
-
-## 7. HTTP: axum wrappen oder selbst bauen?
-
-### Variante A — `akku::http` als axum-Fassade (v0)
-
-Kurzfristig die pragmatische Wahl:
-
-- eigene, kleine API,
-- axum/tokio als Implementierung hinter `feature = "http"`,
-- Escape-Hatch auf den echten axum-Router.
+- Users depend only on `akku`, including for codegen in `[build-dependencies]` (e.g. `protobuf`, `flatbuffers`) instead of extra crates.
+- **Exactly three crates are published** to crates.io: `akku`, `akku-drive`, `akku-cli`. Everything else, including platform code, stays inside `akku`. A crate that published `akku` depends on must itself be on crates.io, so new crates would grow the published set.
+- **Releases stay on `0.0.x` until at least 2027-Q2**, always with an explicit `0.0.N` version ([Release workflow](.agents/workflows/Release.md)).
+- **Ownership without extra crates:** every module lives in its own folder `crates/akku/src/<module>/` with its own metadata file (`meta.toml`) and folder-based `CODEOWNERS` ([akku-module-layout](.agents/skills/akku-module-layout/SKILL.md)).
+- **Few merge conflicts:** a generator checked in CI (`akku catalog gen`) derives shared files such as the module catalog ([`docs/CATALOG.md`](docs/CATALOG.md), later a GitHub Pages tag catalog) from the module metadata.
 
-Vorteile: sofort produktiv, ausgereifte HTTP-Implementierung, weniger Risiko.  
-Nachteile: axum/tokio bleiben im Graph, die API ist von axum geprägt.
+## 4. Namespace principle: flat by default, dynamic families
 
-### Variante B — eigener HTTP/1.1-Kern
+The full rules are in [`Namespace.md`](Namespace.md). In short:
 
-„Axum komplett selbst bauen“ heißt technisch:
+1. **Flat by default** (`akku::http`, `akku::ws`, `akku::json`, `akku::csv`, `akku::tls`, `akku::sql`, `akku::fs`, `akku::net`, `akku::cli`, `akku::base64`, `akku::protobuf`, `akku::flatbuffers`, …).
+2. **Dynamic families:** when related modules grow organically, they are grouped into a family (directly before `1.0`; from `1.0` on through `#[deprecated] pub use` transition aliases).
+3. **Short, crisp names** for families and modules:
+   - `archive/`, `auth/`, `audio/`, `vid/`, `pic/` (media types strictly separate: a DAW needs no `pic`/`vid`, an image editor no `audio`)
+   - `crypto/`, `time/`, `units/`, `math/`, `phy/`, `actor/`, `gpu/`, `wasm/`, `os/`
+4. **Server/client always inside** (`akku::http::{server, client}`, `akku::ws::{server, client}`, `akku::sse::{server, client}`).
+5. **Discovery through tags, not a deep taxonomy:** cross-cutting views (`#web`, `#cli`, `#wasm32`, `#native-0dep`, `#adapter`, `#no_std`, `#maintainer:...`) come from a catalog (GitHub Pages), not from a four-level module tree.
 
-- eigener Request-Parser (Request-Line, Header, Body, Chunked),
-- eigener Router,
-- eigene Response- und Body-Typen,
-- Keep-Alive, Timeouts, Limits, Backpressure,
-- TLS über `rustls`.
+## 5. Minimal features and compile times
 
-Das ist für HTTP/1.1 machbar, aber sicherheitskritisch. Request-Smuggling,
-Header-Limits, langsame Clients und Body-Limits müssen von Anfang an korrekt
-sein. Ein eigener HTTP/2/3-Stack ist ein eigenes Mehrjahresprojekt und gehört
-nicht in v0.
+The Rust linker plus LTO removes unused code from the final binary. Features are therefore used **sparingly**: not per tiny module, but as a guard rail for compile time, platform builds (`wasm32`), and transitional adapters.
 
-Wenn der eigene Kern kommt, sollte er **hinter derselben API** wie Variante A
-liegen. Nutzer dürfen den Unterschied nicht in ihrem Code merken.
+- **Zero-dep everyday modules** (`error`, `bytes`, `id`, `base64`, `hex`, `url`, `html`, `json`, `csv`, `toml`, `units`, `math` core, …) work directly, with no feature juggling.
+- **Heavy, OS-dependent, or still-`adapter` domains** (`http`, `ws`, `sql`, `tls`, `crypto`, `auth`, `archive`, `audio`, `vid`, `pic`, `gpu`, `wasm`, …) sit behind coarse domain features (about 30–60 in total, far below the crates.io limit of 300).
+- **Convenience bundles** (`web`, `cli`, `data`, `sci`, `full`) group typical project setups.
+- `cargo tree -e features -p akku` remains the check for the actual dependency graph.
 
-### Variante C — eigener Router, aber hyper/tokio darunter
+## 6. Native first and WASM model
 
-Mittelweg: eigener Router, eigene Extractor-/Response-Schicht, aber hyper
-bleibt der HTTP-Parser. Das reduziert das Rad, das neu erfunden wird, und
-behält die API-Kontrolle. Diese Variante ist wahrscheinlich der beste
-Kompromiss, falls axum sich zu schwer anfühlt.
+### Native first
 
-### Empfehlung
+akku defines two platform tiers ([`AGENTS.md`](AGENTS.md) §3 and rule 11):
 
-1. **API zuerst definieren**, unabhängig von axum.
-2. v0: axum-Adapter hinter `http`.
-3. Danach: eigener HTTP/1.1-Kern als experimentelles Feature
-   `http-native`, gleiche API.
-4. hyper/tokio nur ersetzen, wenn Messungen und Wartbarkeit es rechtfertigen.
-5. HTTP/2/3/TLS nicht selbst bauen.
+- **Tier 1 (first-class):** macOS, Windows, Linux, iOS, and Android. Every module with OS-dependent behavior ships a native, fast, safe backend for all five in the same PR — no `Unsupported` stubs or Linux-only slices for Tier 1.
+- **Tier 2 (best-effort):** `wasm32` and other special cases, supported only where it costs nothing on Tier 1 (never slower or less safe). The `wasm32` CI check therefore stays optional as an early warning, while native checks are required.
 
-## 8. API-Skizzen
+### WASM model (strictly two-part)
 
-### Ohne Makro: Builder + Handler
+1. **Code that runs *in* WASM (`wasm32` target):**
+   - There is no separate `forwasm::` or `async::wasm` module.
+   - Where it has zero cost on native, client and compute modules (`http::client`, `ws::client`, `sse::client`, `gpu`, `json`, `url`, `time`, `units`, `math`, `pic`, …) support `wasm32` behind the same API via `#[cfg(target_arch = "wasm32")]`.
+   - Native-only server and OS parts (`http::server`, `ws::server`, `net` sockets, `process`, `fs::watch`, `os`) are hidden automatically on `wasm32`.
+2. **Code that runs WASM modules itself (host/guest runtime):**
+   - Lives in its own module `akku::wasm` (`wasm::host`, `wasm::guest`).
 
-```rust
-use akku::http::{App, Request, Response, Result};
+## 7. Backend lifecycle and license policy
 
-#[akku::main]
-async fn main() -> Result<()> {
-    App::new()
-        .get("/", home)
-        .get("/users/{id}", user)
-        .serve("127.0.0.1:3000")
-        .await
-}
+Every module carries an explicit backend status:
 
-async fn home(_: &Request) -> Response {
-    Response::html("<h1>Hello</h1>")
-}
+| Status | Meaning | Example |
+|---|---|---|
+| `native` | 0 external crates, pure akku code on `core`/`alloc`/`std` | `html`, `bytes`, `error`, `base64`, `csv`, `json`, `toml`, `units`, `math` |
+| `fork` | 0 external crates, deliberately adopted and maintained code in the repo | `crypto`, `tls`, `regex`, `archive`, `pic` |
+| `adapter` | temporary external crate (exactly pinned) as a speedup until replaced | `http` (v0 on `axum`/`tokio`), early DB/audio/GPU bindings |
 
-async fn user(request: &Request) -> Result<Response> {
-    let id: u64 = request.param("id")?.parse()?;
-    Ok(Response::html(format!("<h1>User {id}</h1>")))
-}
-```
+Rules:
 
-Das ist bereits eine vollständige API. Kein Makro nötig.
+- Temporary adapter dependencies are **exactly pinned** (`axum = "=0.8.9"`), checked with `cargo deny`/`cargo audit`, and hidden behind akku's own API.
+- Forks come only from MPL-2.0-compatible licenses (MIT, Apache-2.0, BSD, ISC, MPL-2.0), with documented origin and the license text in `THIRD_PARTY_LICENSES`.
+- Security-critical cores (`crypto`, `tls`) are not rewritten untested for prestige; audited forks and adapters take precedence.
 
-### Mit typisierten Extractors
+### `unsafe`
 
-```rust
-use akku::http::{Html, Path};
+`unsafe` is allowed only where no safe way exists (FFI, OS syscalls, sockets, platform APIs), never for convenience or speed, and only inside allowlisted `sys` submodules (`#![allow(unsafe_code)]`) with a `// SAFETY:` comment on every block. The library crate enforces `#![deny(unsafe_code)]`, `#![deny(unsafe_op_in_unsafe_fn)]`, and `#![deny(clippy::undocumented_unsafe_blocks)]`, and CI enforces `.github/unsafe-allowlist.txt` (currently empty; no module uses `unsafe` yet). Policy and mechanics: [AGENTS.md](AGENTS.md) rule 9 and [akku-unsafe](.agents/skills/akku-unsafe/SKILL.md).
 
-async fn user(Path(id): Path<u64>) -> Html<String> {
-    Html(format!("<h1>User {id}</h1>"))
-}
-```
+## 8. API principles
 
-Der Router kann trotzdem ohne Makro registriert werden:
+1. **User-first.** Design the user code first, then the implementation.
+2. **One obvious way.** No trait maze for the common case.
+3. **Swappable backends.** The public akku API stays stable when a module moves from `adapter` to `native` or `fork`.
+4. **Escape hatch where needed.** While an adapter sits underneath (e.g. `App::into_axum`), the way out stays explicitly documented.
+5. **Macros are sugar, not a requirement.** The manual API is pleasant without macros.
+6. **Safe, fast defaults.** No insecure legacy module at the top level (e.g. no `akku::ssl`).
+7. **No Rust keywords.** Module names are never reserved keywords (`task` instead of `async`; no `gen`, `try`, `box`).
 
-```rust
-App::new().get("/users/{id}", user)
-```
+## 9. Success criteria
 
-### Mit Makro als Zucker
+akku succeeds when:
 
-```rust
-let app = akku::http::router! {
-    GET "/" => home,
-    GET "/users/{id}" => user,
-};
-```
-
-oder:
-
-```rust
-#[akku::get("/users/{id}")]
-async fn user(Path(id): Path<u64>) -> Html<String> {
-    Html(format!("<h1>User {id}</h1>"))
-}
-```
-
-### Braucht man dann noch Makros?
-
-**Nein, nicht für die Grundfunktion.** Ein Builder plus typisierte Extractors
-reicht. Makros bleiben sinnvoll für:
-
-- große Route-Tabellen und Compile-Zeit-Prüfung von Methoden/Pfaden,
-- `#[derive(Form)]`, `#[derive(ApiError)]`, `#[derive(Model)]`,
-- wiederkehrende Handler-Signaturen und Body-/Query-Extraktion,
-- eine einheitliche `#[akku::main]`-Hülle.
-
-Die Regel lautet: **erst die manuelle API angenehm machen, dann Makros
-hinzufügen**. Ein Makro über einer schlechten API macht sie nicht gut, sondern
-nur schwerer zu debuggen.
-
-## 9. Beispiel: Original vs. Akku
-
-### Original mit axum
-
-```rust
-use axum::{extract::Path, response::Html, routing::get, Router};
-use tokio::net::TcpListener;
-
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let app = Router::new()
-        .route("/", get(home))
-        .route("/users/{id}", get(user));
-
-    let listener = TcpListener::bind("127.0.0.1:3000").await?;
-    axum::serve(listener, app).await?;
-    Ok(())
-}
-
-async fn home() -> Html<&'static str> {
-    Html("<h1>Hello</h1>")
-}
-
-async fn user(Path(id): Path<u64>) -> Html<String> {
-    Html(format!("<h1>User {id}</h1>"))
-}
-```
-
-### Akku, ohne Router-Makro
-
-```rust
-use akku::http::{App, Html, Path, Result};
-
-#[akku::main]
-async fn main() -> Result<()> {
-    App::new()
-        .get("/", home)
-        .get("/users/{id}", user)
-        .serve("127.0.0.1:3000")
-        .await
-}
-
-async fn home() -> Html<&'static str> {
-    Html("<h1>Hello</h1>")
-}
-
-async fn user(Path(id): Path<u64>) -> Html<String> {
-    Html(format!("<h1>User {id}</h1>"))
-}
-```
-
-### Akku, mit Router-Makro
-
-```rust
-use akku::http::{Html, Path, Result};
-
-#[akku::main]
-async fn main() -> Result<()> {
-    akku::http::serve(akku::http::router! {
-        GET "/" => home,
-        GET "/users/{id}" => user,
-    })
-    .bind("127.0.0.1:3000")
-    .await
-}
-
-async fn home() -> Html<&'static str> {
-    Html("<h1>Hello</h1>")
-}
-
-async fn user(Path(id): Path<u64>) -> Html<String> {
-    Html(format!("<h1>User {id}</h1>"))
-}
-```
-
-Der Unterschied ist ehrlich: Für zwei Routen ist das Makro kein großer Gewinn.
-Es gewinnt bei vielen Routen, Compile-Zeit-Prüfung und einheitlichen Fehlern.
-Wenn es das nicht leistet, bleibt es optional.
-
-## 10. Namens- und Distributionsentscheidung
-
-- `akku` und `akku-drive` sind auf crates.io aktuell frei.
-- `akku` ist als Repo-/Workspace-Name frei.
-- Kein Git-Subtree als primärer Weg: Subtree kopiert Quellcode und hat keine
-  Semver-Auflösung.
-- Während der Entwicklung: `path`-Dependency im Workspace.
-- Für frühe Nutzer: `git`-Dependency mit festem `rev`.
-- Sobald die API steht: `akku` und `akku-drive` mit echtem Minimalcode
-  veröffentlichen, um die Namen zu sichern.
-- Keine 300 Platzhalter-Crates.
-
-## 11. Roadmap
-
-### Phase 0 — Konzept und API-Dream
-
-- [ ] `docs/API-DREAM.md`: nur Nutzercode, keine Interna.
-- [ ] 5 Kernbeispiele: Hello HTTP, JSON-API, Formular, Zeit/Units, Makro.
-- [ ] Entscheidung: `default = []` oder ein kleines Default-Set.
-- [ ] Entscheidung: eigener HTTP-Kern als `http-native` oder nur axum.
-
-### Phase 1 — Kern ohne schwere Dependencies
-
-- [ ] `akku` + `akku-drive` Workspace.
-- [ ] `core`: Error, Bytes, ASCII, Endian.
-- [ ] `units` und `math` als eigene, kleine Module.
-- [ ] Tests, Docs, CI, `cargo deny`/`audit`.
-
-### Phase 2 — Erste echte Domänen
-
-- [ ] `json` hinter `serde_json`, kleine stabile API.
-- [ ] `http` hinter axum, Builder + typisierte Extractors.
-- [ ] Drei Beispiele: Hello, JSON, Form.
-- [ ] `cargo tree`-Budget und Feature-Matrix in CI.
-
-### Phase 3 — Eigener HTTP-Kern (Spike)
-
-- [ ] HTTP/1.1-Parser und Router hinter derselben API.
-- [ ] Sicherheitsfälle: Limits, Timeouts, Chunked, Smuggling.
-- [ ] Benchmark gegen axum; nur behalten, wenn es einen klaren Vorteil gibt.
-
-### Phase 4 — Makros und mehr Domänen
-
-- [ ] `router!`, `#[akku::main]`, `#[derive(Form)]`.
-- [ ] `time`, `xml`, `tls` nach Bedarf.
-- [ ] `akku-cli` nur, wenn ein echter Nutzen entsteht.
-
-## 12. Erfolgskriterien
-
-Akku v0 ist erfolgreich, wenn:
-
-- ein neues Projekt nur `akku` + `std` in der Cargo.toml braucht,
-- drei Beispiele ohne versteckte Crate-Imports kompilieren,
-- `cargo tree -e features` nur die aktivierten Domänen zeigt,
-- die manuelle API ohne Makros angenehm ist,
-- die Makros die API messbar kürzer/klarer machen,
-- `cargo deny`/`audit` grün sind,
-- die HTTP-Performance mindestens auf Augenhöhe mit direktem axum ist,
-- ein Nutzer ohne Akku leicht zu axum/serde zurückkehren kann.
-
-## 13. Offene Entscheidungen
-
-1. **HTTP-Kern:** v0 nur axum, oder sofort eigener HTTP/1.1-Kern?
-2. **Default-Features:** leer, oder `http` + `json` als kleines Default?
-3. **Async-Runtime:** tokio akzeptieren, oder langfristig eigener Kern?
-4. **TLS:** `rustls` direkt, oder eigener `akku::tls`-Adapter mit mehreren Backends?
-5. **API-Stil:** Builder zuerst, `router!` später — oder Makro zuerst?
-6. **Name:** `akku` Repo, `akku` Crate; `akku-drive` für Makros.
-7. **Distribution:** crates.io ab v0.1, git-dependency vorher.
-
-## 14. Leitentscheidung
-
-**Akku wird zuerst eine gute API mit einer kuratierten Implementierung.**
-Nicht zuerst ein Dependency-Sammler. Nicht zuerst ein Mega-Crate. Nicht zuerst
-eine Stdlib.
-
-Die Reihenfolge ist:
-
-1. Nutzercode träumen.
-2. API ohne Makros angenehm machen.
-3. Implementierung hinter Features verstecken.
-4. Makros nur für echte Wiederholung.
-5. Dependencies exakt pinnen und auditieren.
-6. Erst dann über eigene HTTP-/Runtime-Kerne reden.
+- a real project needs only `akku` + `std` in its `Cargo.toml`,
+- Wave 1 everyday modules (`html`, `json`, `csv`, `toml`, `url`, `base64`, `hex`, `cli`, `log`, `time`, `units`, `math`, …) run with **0 external dependencies**,
+- the public API stays stable across `adapter` → `native`/`fork` switches,
+- native targets (macOS, Windows, Linux, mobile) run fast and safely, and best-effort `wasm32` client/compute code compiles without special imports where it costs nothing on native,
+- `cargo test`, `cargo clippy`, `cargo doc`, and `cargo deny`/`audit` are green,
+- the library can grow cleanly from ~58 core modules to 300+ along a clear roadmap ([`docs/ROADMAP.md`](docs/ROADMAP.md)).

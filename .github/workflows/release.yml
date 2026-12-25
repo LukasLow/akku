@@ -22,7 +22,7 @@ jobs:
       CARGO_INCREMENTAL: "0"
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -37,11 +37,30 @@ jobs:
           echo "TAG=v$version" >> "$GITHUB_ENV"
           echo "release version: $version"
 
+      # Fails (does not skip) on any version outside 0.0.x; the rule lives in
+      # RELEASE_SERIES in release.py.
+      - name: Release guard (0.0.x only)
+        run: python3 .github/scripts/release.py --check
+
       - name: Skip when the tag already exists
         run: |
           if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
             echo "tag $TAG already exists; nothing to publish"
             echo "SKIP=1" >> "$GITHUB_ENV"
+          fi
+
+      - name: Skip when the version is already published
+        if: env.SKIP != '1'
+        run: |
+          code=$(curl -s -o /dev/null -w '%{http_code}' \
+            -H "User-Agent: akku-release-ci (https://github.com/LukasLow/akku)" \
+            "https://crates.io/api/v1/crates/akku/$VERSION")
+          if [ "$code" = "200" ]; then
+            echo "akku $VERSION is already published; nothing to publish"
+            echo "SKIP=1" >> "$GITHUB_ENV"
+          elif [ "$code" != "404" ]; then
+            echo "crates.io returned $code for akku $VERSION"
+            exit 1
           fi
 
       - name: Check that a release is prepared

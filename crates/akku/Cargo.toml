@@ -10,16 +10,316 @@ description = "A pragmatic Rust battery pack: one namespace, clear APIs, opt-in 
 keywords = ["batteries", "web", "http", "html", "toolkit"]
 categories = ["web-programming", "development-tools"]
 readme = "README.md"
-include = ["src/**", "Cargo.toml", "README.md"]
+include = ["src/**", "!src/**/_dev/**", "Cargo.toml", "README.md", "LICENSE", "THIRD_PARTY_LICENSES"]
+autotests = false
 
 [features]
-default = ["http"]
-http = ["dep:axum", "dep:tokio"]
+default = []
+full = ["native", "http"]
+native = [
+    "algo",
+    "archive",
+    "base64",
+    "bytes",
+    "cache",
+    "cli",
+    "config",
+    "csv",
+    "dotenv",
+    "env",
+    "error",
+    "fs",
+    "hex",
+    "html",
+    "http-client",
+    "id",
+    "ini",
+    "io",
+    "json",
+    "kv",
+    "log",
+    "markdown",
+    "math",
+    "mime",
+    "net",
+    "process",
+    "regex",
+    "sse",
+    "task",
+    "template",
+    "term",
+    "test",
+    "text",
+    "time",
+    "toml",
+    "units",
+    "url",
+    "ws",
+    "xdr",
+    "xml",
+    "yaml",
+]
+
+algo = []
+archive = []
+base64 = []
+bytes = []
+cache = ["time"]
+cli = []
+config = ["dotenv", "ini", "json", "toml"]
+csv = []
+diff = ["text"]
+dotenv = []
+env = []
+error = []
+fs = []
+hex = []
+html = []
+http-client = []
+http = ["http-client", "dep:akku-drive", "dep:axum", "dep:tokio"]
+id = []
+ini = []
+io = []
+json = []
+kv = ["fs", "time"]
+log = ["term", "time"]
+markdown = ["html"]
+math = []
+mime = []
+# The executor and reactor share a driver and must be compiled together.
+net = ["io", "task"]
+process = []
+regex = []
+sse = ["url"]
+task = ["net"]
+template = ["html", "json"]
+term = []
+test = []
+text = []
+time = []
+toml = []
+units = ["time"]
+url = []
+ws = ["base64", "url"]
+xdr = []
+xml = []
+yaml = ["json"]
 
 [dependencies]
-akku-drive.workspace = true
+akku-drive = { workspace = true, optional = true }
 axum = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 
 [package.metadata.docs.rs]
 all-features = true
+
+# Per-module public-API integration tests live inside each module's folder.
+[[test]]
+name = "base64"
+path = "src/base64/tests.rs"
+required-features = ["base64"]
+
+[[test]]
+name = "bytes"
+path = "src/bytes/tests.rs"
+required-features = ["bytes"]
+
+[[test]]
+name = "cli"
+path = "src/cli/tests.rs"
+required-features = ["cli"]
+
+[[test]]
+name = "config"
+path = "src/config/tests.rs"
+required-features = ["config"]
+
+[[test]]
+name = "csv"
+path = "src/csv/tests.rs"
+required-features = ["csv"]
+
+[[test]]
+name = "dotenv"
+path = "src/dotenv/tests.rs"
+required-features = ["dotenv"]
+
+[[test]]
+name = "env"
+path = "src/env/tests.rs"
+required-features = ["env", "fs"]
+
+[[test]]
+name = "error"
+path = "src/error/tests.rs"
+required-features = ["error"]
+
+[[test]]
+name = "fs"
+path = "src/fs/tests.rs"
+required-features = ["fs", "time"]
+
+[[test]]
+name = "hex"
+path = "src/hex/tests.rs"
+required-features = ["hex"]
+
+[[test]]
+name = "html"
+path = "src/html/tests.rs"
+required-features = ["html"]
+
+[[test]]
+name = "http"
+path = "src/http/tests.rs"
+required-features = ["http", "html"]
+
+[[test]]
+name = "http_client"
+path = "src/http/tests_client.rs"
+required-features = ["http-client"]
+
+[[test]]
+name = "id"
+path = "src/id/tests.rs"
+required-features = ["id"]
+
+[[test]]
+name = "ini"
+path = "src/ini/tests.rs"
+required-features = ["ini"]
+
+[[test]]
+name = "io"
+path = "src/io/tests.rs"
+required-features = ["io", "task"]
+
+[[test]]
+name = "json"
+path = "src/json/tests.rs"
+required-features = ["json"]
+
+[[test]]
+name = "log"
+path = "src/log/tests.rs"
+required-features = ["log"]
+
+[[test]]
+name = "math"
+path = "src/math/tests.rs"
+required-features = ["math"]
+
+[[test]]
+name = "mime"
+path = "src/mime/tests.rs"
+required-features = ["mime"]
+
+[[test]]
+name = "net"
+path = "src/net/tests.rs"
+required-features = ["net"]
+
+[[test]]
+name = "process"
+path = "src/process/tests.rs"
+required-features = ["process", "fs"]
+
+[[test]]
+name = "term"
+path = "src/term/tests.rs"
+required-features = ["term"]
+
+[[test]]
+name = "test_utils"
+path = "src/test/tests.rs"
+required-features = ["test"]
+
+[[test]]
+name = "time"
+path = "src/time/tests.rs"
+required-features = ["time"]
+
+[[test]]
+name = "toml"
+path = "src/toml/tests.rs"
+required-features = ["toml"]
+
+[[test]]
+name = "units"
+path = "src/units/tests.rs"
+required-features = ["units"]
+
+[[test]]
+name = "url"
+path = "src/url/tests.rs"
+required-features = ["url"]
+
+[[test]]
+name = "yaml"
+path = "src/yaml/tests.rs"
+required-features = ["yaml"]
+
+[[test]]
+name = "algo"
+path = "src/algo/tests.rs"
+required-features = ["algo"]
+
+[[test]]
+name = "archive"
+path = "src/archive/tests.rs"
+required-features = ["archive", "test"]
+
+[[test]]
+name = "cache"
+path = "src/cache/tests.rs"
+required-features = ["cache"]
+
+[[test]]
+name = "kv"
+path = "src/kv/tests.rs"
+required-features = ["kv"]
+
+[[test]]
+name = "markdown"
+path = "src/markdown/tests.rs"
+required-features = ["markdown"]
+
+[[test]]
+name = "regex"
+path = "src/regex/tests.rs"
+required-features = ["regex"]
+
+[[test]]
+name = "sse"
+path = "src/sse/tests.rs"
+required-features = ["sse"]
+
+[[test]]
+name = "task"
+path = "src/task/tests.rs"
+required-features = ["task"]
+
+[[test]]
+name = "template"
+path = "src/template/tests.rs"
+required-features = ["template"]
+
+[[test]]
+name = "text"
+path = "src/text/tests.rs"
+required-features = ["text"]
+
+[[test]]
+name = "ws"
+path = "src/ws/tests.rs"
+required-features = ["ws"]
+
+[[test]]
+name = "xdr"
+path = "src/xdr/tests.rs"
+required-features = ["xdr"]
+
+[[test]]
+name = "xml"
+path = "src/xml/tests.rs"
+required-features = ["xml"]
