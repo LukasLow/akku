@@ -127,6 +127,8 @@ pub mod toml;
 pub mod units;
 #[cfg(feature = "url")]
 pub mod url;
+#[cfg(feature = "vfs")]
+pub mod vfs;
 #[cfg(feature = "ws")]
 pub mod ws;
 #[cfg(feature = "xdr")]

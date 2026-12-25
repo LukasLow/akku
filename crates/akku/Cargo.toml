@@ -55,6 +55,7 @@ native = [
     "toml",
     "units",
     "url",
+    "vfs",
     "ws",
     "xdr",
     "xml",
@@ -102,6 +103,7 @@ time = []
 toml = []
 units = ["time"]
 url = []
+vfs = []
 ws = ["base64", "url"]
 xdr = []
 xml = []
@@ -315,6 +317,11 @@ required-features = ["template"]
 name = "text"
 path = "src/text/tests.rs"
 required-features = ["text"]
+
+[[test]]
+name = "vfs"
+path = "src/vfs/tests.rs"
+required-features = ["vfs", "task"]
 
 [[test]]
 name = "ws"
