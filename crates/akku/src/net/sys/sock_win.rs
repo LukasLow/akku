@@ -63,6 +63,55 @@ unsafe extern "system" {
     fn SetHandleInformation(handle: *mut c_void, mask: u32, flags: u32) -> i32;
 }
 
+// BY_HANDLE_FILE_INFORMATION (fileapi.h). FILETIME is two DWORDs with DWORD alignment.
+#[repr(C)]
+#[derive(Default)]
+struct FileInformation {
+    attributes: u32,
+    creation: [u32; 2],
+    access: [u32; 2],
+    write: [u32; 2],
+    volume_serial: u32,
+    size_high: u32,
+    size_low: u32,
+    links: u32,
+    index_high: u32,
+    index_low: u32,
+}
+
+// SAFETY: kernel32 takes a HANDLE and a writable BY_HANDLE_FILE_INFORMATION
+// pointer and returns a Win32 BOOL. The caller keeps both live through the call.
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetFileInformationByHandle(handle: *mut c_void, info: *mut FileInformation) -> i32;
+}
+
+pub(crate) fn file_identity(path: &Path) -> io::Result<(u64, u64)> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+    // OpenOptions wraps CreateFileW and File calls CloseHandle on every exit.
+    // Query the reparse point itself without requesting data access.
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    let mut info = FileInformation::default();
+    // SAFETY: file owns the live handle and info is an exclusive, correctly
+    // aligned output buffer of the exact Win32 layout. Every field is a DWORD.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if info.attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let index = (u64::from(info.index_high) << 32) | u64::from(info.index_low);
+    Ok((u64::from(info.volume_serial), index))
+}
+
 fn last_wsa_error() -> i32 {
     // SAFETY: `WSAGetLastError` has no preconditions; it reads the calling
     // thread's last Winsock error code.
@@ -277,8 +326,8 @@ pub(crate) fn set(h: Handle<'_>, level: i32, key: i32, v: i32) -> io::Result<()>
     set_words(h, level, key, &[v])
 }
 
-fn get_words<const N: usize>(h: Handle<'_>, level: i32, key: i32) -> io::Result<[i32; N]> {
-    let mut value = [0i32; N];
+pub(crate) fn get(h: Handle<'_>, level: i32, key: i32) -> io::Result<i32> {
+    let mut value = 0i32;
     let mut len = std::mem::size_of_val(&value) as i32;
     // SAFETY: len describes writable, exclusively borrowed storage. All bit patterns are valid.
     check(unsafe {
@@ -286,18 +335,17 @@ fn get_words<const N: usize>(h: Handle<'_>, level: i32, key: i32) -> io::Result<
             h.as_raw_socket() as usize,
             level,
             key,
-            value.as_mut_ptr().cast(),
+            std::ptr::addr_of_mut!(value).cast(),
             &mut len,
         )
     })?;
-    if len as usize != std::mem::size_of_val(&value) {
-        return Err(io::ErrorKind::InvalidData.into());
+    match len {
+        4 => Ok(value),
+        // Providers can return a short SO_KEEPALIVE flag. The buffer starts
+        // zeroed, so unwritten bytes cannot turn a false flag into true.
+        1 | 2 if level == SOL && key == KEEPALIVE => Ok(i32::from(value != 0)),
+        _ => Err(io::ErrorKind::InvalidData.into()),
     }
-    Ok(value)
-}
-
-pub(crate) fn get(h: Handle<'_>, level: i32, key: i32) -> io::Result<i32> {
-    Ok(get_words::<1>(h, level, key)?[0])
 }
 
 pub(crate) fn linger(h: Handle<'_>) -> io::Result<Option<Duration>> {

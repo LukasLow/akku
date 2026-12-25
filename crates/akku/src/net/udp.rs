@@ -32,9 +32,12 @@ use std::future::poll_fn;
 /// - Each `send`/`send_to` sends the entire buffer as one datagram or returns
 ///   an error (for example `EMSGSIZE` when larger than the OS or protocol
 ///   limit); datagrams are never silently truncated on send.
-/// - `send(&[])` sends an empty datagram, and `Ok(0)` from `recv`/`recv_from`
-///   is an empty datagram (never EOF).
-/// - On Unix, receiving into a buffer smaller than the datagram fills the
+/// - `send(&[])` sends an empty datagram. With a non-empty receive buffer,
+///   a zero-byte receive indicates an empty datagram, never EOF.
+/// - For a non-empty datagram, `recv(&mut [])` returns `Ok(0)` on macOS and
+///   iOS and leaves the datagram queued. Linux and Android return `Ok(0)`
+///   and consume it. Windows reports `WSAEMSGSIZE` and discards it.
+/// - On Unix, receiving into a non-empty buffer smaller than the datagram fills the
 ///   buffer, returns `Ok(buf.len())`, and discards the rest. On Windows, the
 ///   buffer is filled, `Err` with raw OS error `10040` (`WSAEMSGSIZE`) is
 ///   returned, and the rest is discarded. Use a 65,536-byte buffer to avoid

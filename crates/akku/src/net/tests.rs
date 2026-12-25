@@ -1812,12 +1812,13 @@ fn p2_02_udp_zero_length_datagrams_per_os() {
             }
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             {
-                eprintln!("p2_02 Darwin recv(&mut []) on non-empty UDP datagram => {res:?}");
-                assert_eq!(res.unwrap(), 0, "Darwin consumes into empty buf as Ok(0)");
+                assert_eq!(res.unwrap(), 0);
+                // Darwin leaves the first UDP datagram queued for a non-empty buffer.
+                let n = rx.recv(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], b"non-empty");
             }
 
-            // Regardless of OS, the non-empty datagram was consumed/discarded
-            // and the following datagram arrives cleanly.
+            // The following datagram must still arrive intact on every OS.
             let n = rx.recv(&mut buf).await.unwrap();
             assert_eq!(&buf[..n], b"following");
         });
@@ -3029,13 +3030,11 @@ fn p2_w3_windows_af_unix_unlink_on_drop() {
             assert!(p2.exists());
             std::fs::remove_file(&p2).unwrap();
 
-            // Replaced path (different creation_time) is not removed when first drops.
+            // Immediate rebinding can inherit the old creation time via NTFS tunneling.
             let p3 = dir.path("id.sock");
             let p3_moved = dir.path("id.moved.sock");
             let first = AsyncUnixListener::bind(&p3).unwrap();
             std::fs::rename(&p3, &p3_moved).unwrap();
-            // Ensure distinct Windows FILETIME creation_time (100ns tick; sleep 20ms).
-            thread::sleep(Duration::from_millis(20));
             let second = AsyncUnixListener::bind(&p3).unwrap();
             drop(first);
             assert!(
@@ -4035,18 +4034,26 @@ fn p2_39_socket_opts_buffer_sizes_and_macos_cap() {
             assert!(udp.recv_buffer_size().unwrap() >= 64 * 1024);
             assert!(udp.send_buffer_size().unwrap() >= 64 * 1024);
 
-            // On macOS, a size above kern.ipc.maxsockbuf (8 MiB default)
-            // returns Err and never panics.
+            // XNU sbreserve can clamp an oversized request or reject it with ENOBUFS.
             #[cfg(target_os = "macos")]
             {
                 let huge = i32::MAX as usize;
-                assert!(udp.set_recv_buffer_size(huge).is_err());
-                assert!(AsyncUdpSocket::bind_with(
-                    loopback_v4(),
-                    &SocketOpts::new().recv_buffer_size(huge),
-                )
-                .await
-                .is_err());
+                let check_cap = |result: std::io::Result<usize>| match result {
+                    Ok(size) => assert!((64 * 1024 + 1..huge).contains(&size), "size = {size}"),
+                    Err(err) => assert_eq!(err.raw_os_error(), Some(55), "expected ENOBUFS: {err}"),
+                };
+                check_cap(
+                    udp.set_recv_buffer_size(huge)
+                        .map(|()| udp.recv_buffer_size().unwrap()),
+                );
+                check_cap(
+                    AsyncUdpSocket::bind_with(
+                        loopback_v4(),
+                        &SocketOpts::new().recv_buffer_size(huge),
+                    )
+                    .await
+                    .map(|socket| socket.recv_buffer_size().unwrap()),
+                );
             }
         });
     });

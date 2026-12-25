@@ -63,7 +63,7 @@ fn identity(path: &Path) -> io::Result<(u64, u64)> {
         if m.file_attributes() & 0x400 == 0 || m.file_type().is_symlink() {
             return Err(invalid());
         }
-        Ok((m.creation_time(), 0))
+        sock::file_identity(path)
     }
 }
 
@@ -276,7 +276,7 @@ impl From<UnixSocketAddr> for std::os::unix::net::SocketAddr {
 /// (before closing the socket). Cleanup is best-effort: the path is resolved to
 /// an absolute path before binding, its file identity is recorded immediately
 /// after binding (`(dev, ino)` and socket type on Unix; reparse point and
-/// creation time on Windows), and the path is removed only if it still matches
+/// volume serial number plus file index on Windows). Removal requires a match with
 /// that identity. Because bind, identity capture, check, and removal are
 /// separate filesystem operations, bind socket files inside a private, trusted
 /// parent directory (which also governs access control, as socket files inherit
