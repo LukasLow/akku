@@ -750,7 +750,7 @@ impl SocketOpts {
     pub fn recv_buffer_size(self, bytes: usize) -> Self;
     /// `SO_SNDBUF` in bytes (`1..=i32::MAX`).
     pub fn send_buffer_size(self, bytes: usize) -> Self;
-    /// `IP_TTL` / unicast hops (`1..=255`), set through safe std `set_ttl`.
+    /// IPv4 TTL / IPv6 unicast hops (`1..=255`).
     pub fn ttl(self, ttl: u32) -> Self;
     /// `SO_BROADCAST` (UDP only), set through safe std `set_broadcast`.
     pub fn broadcast(self, on: bool) -> Self;
@@ -932,7 +932,7 @@ impl AsyncUnixListener {
     pub fn bind_addr(addr: &UnixSocketAddr) -> io::Result<Self>;
     pub async fn accept(&self) -> io::Result<(AsyncUnixStream, UnixSocketAddr)>;
     pub fn poll_accept(&self, cx: &mut Context<'_>) -> Poll<io::Result<(AsyncUnixStream, UnixSocketAddr)>>;
-    /// Unlink-on-drop starts disabled for adopted sockets. Modifies the caller's
+    /// Adopted sockets cannot enable unlink-on-drop. Modifies the caller's
     /// socket (non-blocking; Darwin `SO_NOSIGPIPE`; decision Q8).
     #[cfg(unix)]
     pub fn from_std(listener: std::os::unix::net::UnixListener) -> io::Result<Self>;
@@ -1093,8 +1093,8 @@ The default is **on** for sockets that akku binds to a pathname (`bind`, `bind_a
    - Unix: `FileTypeExt::is_socket` and the same `(dev, ino)`.
    - Windows: still a reparse point with the same `creation_time`.
 
-   A path that another process has since replaced or rebound is never deleted. The window between the check and the removal is a documented TOCTOU of microseconds.
-3. Abstract and unnamed addresses are never unlinked. `from_std` starts with unlink off, because akku does not know who owns the file. `set_unlink_on_drop(true)` on such a socket records the identity at that point.
+   A detected replacement is left in place. Identity checks and removal are separate operations, so callers must use a trusted directory.
+3. Abstract and unnamed addresses are never unlinked. Adopted sockets cannot enable unlink-on-drop (`InvalidInput`). Their saved address may already name a replacement, and the socket descriptor's identity does not portably identify the filesystem entry. Only akku's own bind records a cleanup identity.
 4. `into_std` (Unix only) disarms the unlink. Unlinking also happens if a panic unwinds through the owner (the drop runs), but not on `process::exit` or abort.
 5. `bind` never deletes an existing file. Removing a stale file is left to the caller, and the documented pattern is "connect → `ConnectionRefused` → `remove_file` → `bind`".
 
@@ -1105,11 +1105,11 @@ See open question 4.
 - `bind_with`/`connect_with` validate every option first, without touching any socket, and return `InvalidInput` for:
   - out-of-range values: keepalive idle or interval outside `1 s..=32_767 s` (Linux `MAX_TCP_KEEPIDLE`/`MAX_TCP_KEEPINTVL`, applied on every OS for uniform behaviour), retries outside `1..=127` (Linux `MAX_TCP_KEEPCNT`), buffer sizes outside `1..=i32::MAX`, and TTL outside `1..=255`;
   - options that do not apply to the protocol: `nodelay`/`keepalive`/`zero_linger`/`backlog` on UDP, `broadcast` on TCP, and `backlog` on `connect_with`. Failing loudly is chosen over silently ignoring them (open question 15).
-- Per resolved address: `socket()` (non-inheritable: `SOCK_CLOEXEC`, Darwin `FD_CLOEXEC`, Windows `WSA_FLAG_NO_HANDLE_INHERIT`), then pre-bind options via FFI (`SO_REUSEADDR`, `SO_REUSEPORT`, `IPV6_V6ONLY` for V6 only, `SO_RCVBUF`, `SO_SNDBUF`), then options that also work through std after the fd is wrapped (`set_ttl`, `set_nodelay`, `set_broadcast`), then keepalive and linger via FFI, then `bind` and, for listeners, `listen(backlog)` or, for streams, the non-blocking `connect`. The first address that succeeds wins, and otherwise the last error is returned (std `each_addr` semantics).
+- Per resolved address: `socket()` (non-inheritable: `SOCK_CLOEXEC`, Darwin `FD_CLOEXEC`, Windows `WSA_FLAG_NO_HANDLE_INHERIT`), then pre-bind options via FFI (`SO_REUSEADDR`, `SO_REUSEPORT`, `IPV6_V6ONLY` for IPv6 UDP and outgoing TCP, `SO_RCVBUF`, `SO_SNDBUF`), then options that also work through std after the fd is wrapped (`set_only_v6` on the still-unbound TCP listener, IPv4 `set_ttl`, `set_nodelay`, `set_broadcast`), then keepalive and linger via FFI, then `bind` and, for listeners, `listen(backlog)` or, for streams, the non-blocking `connect`. The first address that succeeds wins, and otherwise the last error is returned (std `each_addr` semantics).
 - **How listener options reach accepted streams (decision Q15).**
   - Re-applied explicitly to every accepted stream: `nodelay`, `keepalive` (all fields), `zero_linger`, and, on Darwin, `SO_NOSIGPIPE`. Linux inherits these, but Darwin inheritance is a GUESS, so akku does not rely on it.
   - Inherited, never re-applied: `recv_buffer_size` and `send_buffer_size`. They must be set before `listen` to affect window scaling, and setting them again after the handshake changes nothing useful.
-  - `ttl` is inherited on Linux, Darwin, and Windows; std's `set_ttl` on the listener sets `IP_TTL` on the listening socket, and accepted sockets copy it. GUESS on Darwin, which test 35 pins. If test 35 shows Darwin does not inherit it, `ttl` moves to the re-applied list.
+  - When configured by the builder or setter, accept reads the current listener TTL and applies it to the stream. IPv4 uses std, while IPv6 uses `IPV6_UNICAST_HOPS` because Rust 1.85 only exposes `IP_TTL`.
 - **Accept-path failures (missing item a).** If re-applying an option to an accepted socket fails, akku closes that connection and keeps accepting. Examples: `EINVAL` on macOS when the peer already reset the socket, for `TCP_NODELAY`, `SO_KEEPALIVE`, `SO_LINGER`, or `SO_NOSIGPIPE`. `poll_accept` **never** returns that error: it drops the socket, spends one budget unit, and continues with the next queued connection, or waits. A rate-limited `log` line is deferred until `akku::log` integration exists. Test 35b covers this where it is feasible.
 - Getters read back what the OS reports. Linux doubles `SO_RCVBUF`/`SO_SNDBUF` and caps them at `rmem_max`/`wmem_max`; Darwin returns `ENOBUFS` above `kern.ipc.maxsockbuf` (8 MiB on the dev host). These are passed through.
 
@@ -1119,7 +1119,7 @@ See open question 4.
 
 | Operation | Linux / Android | macOS / iOS | Windows |
 |---|---|---|---|
-| UDP `bind`, `connect`, `send*`, `recv*`, `peek*`, multicast, broadcast, TTL | safe `std::net::UdpSocket` | safe std | safe std |
+| UDP `bind`, `connect`, `send*`, `recv*`, `peek*`, multicast, broadcast, IPv4 TTL | safe `std::net::UdpSocket` | safe std | safe std |
 | UDP: disable ICMP reset reporting | — | — | `WSAIoctl(SIO_UDP_CONNRESET, FALSE)` + `WSAIoctl(SIO_UDP_NETRESET, FALSE)` |
 | TCP `peek` | safe std `TcpStream::peek` | safe std | safe std |
 | Unix listener `bind` | safe std `UnixListener` | safe std | `WSASocketW(AF_UNIX)` + `bind` + `listen` (existing `sock_win.rs` sites, `RawSockAddr::Unix`) |
@@ -1132,11 +1132,11 @@ See open question 4.
 | Unix datagram (all) | safe std `UnixDatagram`; connected `send` via `send(MSG_NOSIGNAL)` | safe std | — (`#[cfg(unix)]`, no `SOCK_DGRAM`) |
 | Unlink-on-drop | safe `std::fs` (`dev`/`ino`) | safe `std::fs` (`dev`/`ino`) | safe `std::fs` (reparse point + `creation_time`) |
 | `SocketOpts` socket creation | `socket(.. \| SOCK_NONBLOCK \| SOCK_CLOEXEC)` (FFI) | `socket` + `fcntl(F_SETFD)` + `SO_NOSIGPIPE` (FFI) | `WSASocketW(.., WSA_FLAG_OVERLAPPED \| WSA_FLAG_NO_HANDLE_INHERIT)` (+ `SetHandleInformation` fallback) |
-| `SO_REUSEADDR`, `SO_REUSEPORT`, `IPV6_V6ONLY`, `SO_RCVBUF`, `SO_SNDBUF`, `SO_KEEPALIVE`, `SO_LINGER` | `setsockopt`/`getsockopt` | `setsockopt`/`getsockopt` (`SO_LINGER_SEC`) | `setsockopt`/`getsockopt` (`SO_REUSEPORT` absent) |
+| `SO_REUSEADDR`, `SO_REUSEPORT`, `IPV6_V6ONLY` (UDP and outgoing TCP), `IPV6_UNICAST_HOPS`, `SO_RCVBUF`, `SO_SNDBUF`, `SO_KEEPALIVE`, `SO_LINGER` | `setsockopt`/`getsockopt` | `setsockopt`/`getsockopt` (`SO_LINGER_SEC`) | `setsockopt`/`getsockopt` (`SO_REUSEPORT` absent) |
 | Keepalive idle / interval / retries | `TCP_KEEPIDLE` / `TCP_KEEPINTVL` / `TCP_KEEPCNT` | `TCP_KEEPALIVE` / `TCP_KEEPINTVL` / `TCP_KEEPCNT` | `WSAIoctl(SIO_KEEPALIVE_VALS)` (ms) + `setsockopt(TCP_KEEPCNT)` (Windows 10 1703+) |
 | `bind`, `listen` for `bind_with` | FFI | FFI | FFI |
 | Non-blocking TCP connect (Phase 1, consolidated, open question 10) | FFI | FFI | FFI |
-| `nodelay`, `ttl`, `broadcast` in `SocketOpts` | safe std on the wrapped fd | safe std | safe std |
+| `nodelay`, IPv4 `ttl`, `broadcast` in `SocketOpts` | safe std on the wrapped fd | safe std | safe std |
 
 #### P2.4.2 Constants (verified against `rust-lang/libc@1e106cd95539f5faf40687bc9c380b1185d52715`, `windows-sys 0.61.2`, and std `windows_sys.rs` at `rust-lang/rust@bc9132daa5c0be572ebb81304f6039d947298e67`)
 
@@ -1511,7 +1511,7 @@ Decided by **Orcha + independent Opus review, 2026-11-26** (the human delegated 
 | Q12 | Zero linger only | Accepted. | P2.2.1, P2.5.3 |
 | Q13 | No blocking Unix re-exports | Accepted. | P2.5.8 |
 | Q14 | Unix connect with a full backlog | Accepted, with the rule written down: on Linux, `EAGAIN` from an AF_UNIX `connect` is returned directly and never enters `poll_io`/`try_io`. The rustdoc says `WouldBlock` means "backlog full". | P2.2.3, P2.3.2, P2.8 test 19 |
-| Q15 | Inapplicable options fail loudly | Accepted. The design states how each listener option reaches accepted streams: `nodelay`/`keepalive`/`zero_linger`/`SO_NOSIGPIPE` are re-applied; buffer sizes and `ttl` are inherited (Darwin `ttl` is a GUESS that test 35 pins). | P2.3.5, P2.8 test 35 |
+| Q15 | Inapplicable options fail loudly | Accepted. The design states how each listener option reaches accepted streams: `nodelay`/`keepalive`/`zero_linger`/`SO_NOSIGPIPE` are re-applied; buffer sizes are inherited and explicitly configured TTL is copied from the live listener. | P2.3.5, P2.8 test 35 |
 
 Missing items added:
 

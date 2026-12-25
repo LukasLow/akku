@@ -442,9 +442,9 @@
       "wasm32": false,
       "feature": null,
       "wave": 2,
-      "summary": "std::net superset with native async TCP listeners and streams across all Tier-1 platforms.",
+      "summary": "std::net superset with async TCP, UDP, Unix domain sockets and socket options.",
       "owners": ["LukasLow"],
-      "tags": ["net", "tcp", "async", "sockets", "std-superset"],
+      "tags": ["net", "tcp", "udp", "unix", "async", "sockets", "std-superset"],
       "derived_tags": ["native-0dep"],
       "source": null,
       "path": "crates/akku/src/net"

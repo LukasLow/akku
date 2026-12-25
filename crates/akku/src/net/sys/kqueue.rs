@@ -2,9 +2,9 @@
 
 #![allow(unsafe_code)]
 
-use std::ffi::{c_int, c_void};
+use std::ffi::c_int;
 use std::io;
-use std::net::SocketAddr;
+
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -28,13 +28,6 @@ pub(crate) const NOTE_TRIGGER: u32 = 0x0100_0000;
 pub(crate) const F_SETFD: c_int = 2;
 pub(crate) const FD_CLOEXEC: c_int = 1;
 
-pub(crate) const AF_INET: c_int = 2;
-pub(crate) const AF_INET6: c_int = 30;
-pub(crate) const SOCK_STREAM: c_int = 1;
-pub(crate) const SOL_SOCKET: c_int = 0xffff;
-pub(crate) const SO_NOSIGPIPE: c_int = 0x1022;
-pub(crate) const EINPROGRESS: c_int = 36;
-pub(crate) const EINTR: c_int = 4;
 pub(crate) const ENOENT: c_int = 2;
 pub(crate) const EPIPE: c_int = 32;
 
@@ -56,27 +49,6 @@ pub(crate) struct Timespec {
     pub(crate) tv_nsec: i64,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct SockAddrIn {
-    pub(crate) sin_len: u8,
-    pub(crate) sin_family: u8,
-    pub(crate) sin_port: u16,
-    pub(crate) sin_addr: [u8; 4],
-    pub(crate) sin_zero: [u8; 8],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct SockAddrIn6 {
-    pub(crate) sin6_len: u8,
-    pub(crate) sin6_family: u8,
-    pub(crate) sin6_port: u16,
-    pub(crate) sin6_flowinfo: u32,
-    pub(crate) sin6_addr: [u8; 16],
-    pub(crate) sin6_scope_id: u32,
-}
-
 // Apple 64-bit LP64 (macOS and iOS on aarch64 and x86_64).
 const _: () = {
     assert!(core::mem::size_of::<Kevent>() == 32);
@@ -91,20 +63,6 @@ const _: () = {
     assert!(core::mem::size_of::<Timespec>() == 16);
     assert!(core::mem::offset_of!(Timespec, tv_sec) == 0);
     assert!(core::mem::offset_of!(Timespec, tv_nsec) == 8);
-
-    assert!(core::mem::size_of::<SockAddrIn>() == 16);
-    assert!(core::mem::offset_of!(SockAddrIn, sin_len) == 0);
-    assert!(core::mem::offset_of!(SockAddrIn, sin_family) == 1);
-    assert!(core::mem::offset_of!(SockAddrIn, sin_port) == 2);
-    assert!(core::mem::offset_of!(SockAddrIn, sin_addr) == 4);
-
-    assert!(core::mem::size_of::<SockAddrIn6>() == 28);
-    assert!(core::mem::offset_of!(SockAddrIn6, sin6_len) == 0);
-    assert!(core::mem::offset_of!(SockAddrIn6, sin6_family) == 1);
-    assert!(core::mem::offset_of!(SockAddrIn6, sin6_port) == 2);
-    assert!(core::mem::offset_of!(SockAddrIn6, sin6_flowinfo) == 4);
-    assert!(core::mem::offset_of!(SockAddrIn6, sin6_addr) == 8);
-    assert!(core::mem::offset_of!(SockAddrIn6, sin6_scope_id) == 24);
 };
 
 // SAFETY: every declaration matches the platform C ABI signature (argument and
@@ -121,9 +79,6 @@ unsafe extern "C" {
         timeout: *const Timespec,
     ) -> c_int;
     fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
-    fn socket(domain: c_int, ty: c_int, protocol: c_int) -> c_int;
-    fn setsockopt(fd: c_int, level: c_int, name: c_int, val: *const c_void, len: u32) -> c_int;
-    fn connect(fd: c_int, addr: *const c_void, len: u32) -> c_int;
 }
 
 /// `ident` and `udata` of the `EVFILT_USER` wakeup event.
@@ -332,90 +287,6 @@ fn set_cloexec(fd: c_int) -> io::Result<()> {
     // of the call; `F_SETFD` takes one `c_int` argument.
     cvt(unsafe { fcntl(fd, F_SETFD, FD_CLOEXEC) })?;
     Ok(())
-}
-
-/// Starts a non-blocking TCP connect; returns `(stream, connected_now)`.
-pub(crate) fn connect_nonblocking(addr: SocketAddr) -> io::Result<(std::net::TcpStream, bool)> {
-    let domain = match addr {
-        SocketAddr::V4(_) => AF_INET,
-        SocketAddr::V6(_) => AF_INET6,
-    };
-    // SAFETY: `socket` takes plain integer arguments and has no pointers.
-    let raw = cvt(unsafe { socket(domain, SOCK_STREAM, 0) })?;
-    // SAFETY: `raw` is a fresh, valid descriptor (checked `>= 0` above) that
-    // nothing else owns; `OwnedFd` takes sole ownership and closes it on error.
-    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-    set_cloexec(fd.as_raw_fd())?;
-    let one: c_int = 1;
-    // SAFETY: `fd` is an open socket owned above; `&one` points to an
-    // initialized `c_int` and `len` is exactly its size.
-    cvt(unsafe {
-        setsockopt(
-            fd.as_raw_fd(),
-            SOL_SOCKET,
-            SO_NOSIGPIPE,
-            (&one as *const c_int).cast::<c_void>(),
-            std::mem::size_of::<c_int>() as u32,
-        )
-    })?;
-    // `O_NONBLOCK` through the safe std API (ioctl `FIONBIO`).
-    let stream = std::net::TcpStream::from(fd);
-    stream.set_nonblocking(true)?;
-
-    let ret = match addr {
-        SocketAddr::V4(a) => {
-            let sa = SockAddrIn {
-                sin_len: std::mem::size_of::<SockAddrIn>() as u8,
-                sin_family: AF_INET as u8,
-                sin_port: a.port().to_be(),
-                sin_addr: a.ip().octets(),
-                sin_zero: [0; 8],
-            };
-            // SAFETY: `stream` owns an open socket; the pointer refers to an
-            // initialized `SockAddrIn` on this stack frame, and `len` is its
-            // exact size, so the kernel reads only inside it.
-            unsafe {
-                connect(
-                    stream.as_raw_fd(),
-                    (&sa as *const SockAddrIn).cast::<c_void>(),
-                    std::mem::size_of::<SockAddrIn>() as u32,
-                )
-            }
-        }
-        SocketAddr::V6(a) => {
-            let sa = SockAddrIn6 {
-                sin6_len: std::mem::size_of::<SockAddrIn6>() as u8,
-                sin6_family: AF_INET6 as u8,
-                sin6_port: a.port().to_be(),
-                // Host byte order, exactly as std's `socket_addr_to_c` does,
-                // so `peer_addr()` round-trips this value unchanged.
-                sin6_flowinfo: a.flowinfo(),
-                sin6_addr: a.ip().octets(),
-                sin6_scope_id: a.scope_id(),
-            };
-            // SAFETY: `stream` owns an open socket; the pointer refers to an
-            // initialized `SockAddrIn6` on this stack frame, and `len` is its
-            // exact size, so the kernel reads only inside it.
-            unsafe {
-                connect(
-                    stream.as_raw_fd(),
-                    (&sa as *const SockAddrIn6).cast::<c_void>(),
-                    std::mem::size_of::<SockAddrIn6>() as u32,
-                )
-            }
-        }
-    };
-    let connected = if ret == 0 {
-        true
-    } else {
-        let err = io::Error::last_os_error();
-        match err.raw_os_error() {
-            // EINTR on a non-blocking connect: the handshake continues.
-            Some(EINPROGRESS) | Some(EINTR) => false,
-            _ => return Err(err),
-        }
-    };
-    Ok((stream, connected))
 }
 
 #[cfg(test)]

@@ -146,6 +146,8 @@ use std::time::Duration;
 use crate::io::{AsyncRead, AsyncWrite};
 #[cfg(not(target_arch = "wasm32"))]
 use reactor::{Direction, Reactor, Registration, Waiters};
+#[cfg(not(target_arch = "wasm32"))]
+use sys::sock;
 
 /// Single-syscall read/write slice cap (`1 << 30`, as in Go's `internal/poll`).
 #[cfg(not(target_arch = "wasm32"))]
@@ -162,6 +164,15 @@ async fn coop_step() {
         Poll::Ready(())
     })
     .await
+}
+
+/// Charge address errors that bypass the budgeted I/O poll.
+#[cfg(not(target_arch = "wasm32"))]
+async fn budget_error<T>(result: io::Result<T>) -> io::Result<T> {
+    if result.is_err() {
+        coop_step().await;
+    }
+    result
 }
 
 /// Borrows the OS handle of a std socket in the form `sys` expects.
@@ -190,6 +201,8 @@ fn handle<T: AsSocket>(socket: &T) -> sys::Handle<'_> {
 pub struct AsyncTcpListener {
     /// `None` only after [`AsyncTcpListener::into_std`] moved it out.
     inner: Option<std::net::TcpListener>,
+    opts: SocketOpts,
+    explicit_ttl: std::sync::atomic::AtomicBool,
     reg: Registration,
 }
 
@@ -207,10 +220,7 @@ impl AsyncTcpListener {
     /// (`getaddrinfo`) on the runtime thread, which stalls every task until it
     /// returns. Pass a [`SocketAddr`] (or an IP literal) to avoid that.
     pub async fn bind<A: ToSocketAddrs>(addr: A) -> io::Result<Self> {
-        coop_step().await;
-        let reactor = crate::task::current_reactor()?;
-        let listener = std::net::TcpListener::bind(addr)?;
-        Self::register(listener, reactor)
+        Self::bind_with(addr, &SocketOpts::new()).await
     }
 
     /// Creates a new `AsyncTcpListener` bound to `addr`, applying `opts`
@@ -226,9 +236,14 @@ impl AsyncTcpListener {
     ///
     /// A host name in `addr` is resolved with the blocking system resolver
     /// (`getaddrinfo`) on the runtime thread.
-    #[allow(unused_variables)]
     pub async fn bind_with<A: ToSocketAddrs>(addr: A, opts: &SocketOpts) -> io::Result<Self> {
-        todo!()
+        coop_step().await;
+        opts.validate(opts::Kind::Listener)?;
+        let reactor = crate::task::current_reactor()?;
+        let mut listener = Self::register(each_addr(addr, |a| sys::bind_tcp(a, opts))?, reactor)?;
+        listener.opts = opts.clone();
+        *listener.explicit_ttl.get_mut() = opts.ttl.is_some();
+        Ok(listener)
     }
 
     fn register(listener: std::net::TcpListener, reactor: Arc<Reactor>) -> io::Result<Self> {
@@ -236,6 +251,8 @@ impl AsyncTcpListener {
         let reg = Registration::new(reactor, true, Waiters::Shared)?;
         Ok(Self {
             inner: Some(listener),
+            opts: SocketOpts::new(),
+            explicit_ttl: false.into(),
             reg,
         })
     }
@@ -268,14 +285,25 @@ impl AsyncTcpListener {
         &self,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<(AsyncTcpStream, SocketAddr)>> {
-        let accept = || self.io().accept();
-        let (stream, peer) =
-            ready!(self
-                .reg
-                .poll_io(cx, Direction::Read, handle(self.io()), accept))?;
-        // Accepted sockets may already hold data: seed readiness optimistically.
-        let stream = AsyncTcpStream::register(stream, Arc::clone(self.reg.reactor()), true);
-        Poll::Ready(stream.map(|s| (s, peer)))
+        loop {
+            let accept = || self.io().accept();
+            let (stream, peer) =
+                ready!(self
+                    .reg
+                    .poll_io(cx, Direction::Read, handle(self.io()), accept))?;
+            // Accepted sockets may already hold data: seed readiness optimistically.
+            if self.opts.stream(&stream).is_err() {
+                continue;
+            }
+            if self.explicit_ttl.load(std::sync::atomic::Ordering::Relaxed) {
+                let ttl = self.ttl()?;
+                if opts::ttl(handle(&stream), peer.is_ipv6(), ttl, |v| stream.set_ttl(v)).is_err() {
+                    continue;
+                }
+            }
+            let stream = AsyncTcpStream::register(stream, Arc::clone(self.reg.reactor()), true);
+            return Poll::Ready(stream.map(|s| (s, peer)));
+        }
     }
 
     /// Wraps an existing [`std::net::TcpListener`], switching it to
@@ -304,14 +332,21 @@ impl AsyncTcpListener {
         self.io().local_addr()
     }
 
-    /// Gets the value of the `IP_TTL` option for this socket.
+    /// Gets the value of the IPv4 TTL or IPv6 unicast hop limit for this socket.
     pub fn ttl(&self) -> io::Result<u32> {
-        self.io().ttl()
+        opts::get_ttl(handle(self.io()), self.local_addr()?.is_ipv6(), || {
+            self.io().ttl()
+        })
     }
 
-    /// Sets the value of the `IP_TTL` option for this socket.
+    /// Sets the value of the IPv4 TTL or IPv6 unicast hop limit for this socket.
     pub fn set_ttl(&self, ttl: u32) -> io::Result<()> {
-        self.io().set_ttl(ttl)
+        opts::ttl(handle(self.io()), self.local_addr()?.is_ipv6(), ttl, |v| {
+            self.io().set_ttl(v)
+        })?;
+        self.explicit_ttl
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
     }
 
     /// Gets the value of the `SO_ERROR` option on this socket.
@@ -404,22 +439,7 @@ impl AsyncTcpStream {
     /// avoid that. The connect itself has no timeout of its own beyond the
     /// operating system's TCP handshake timeout.
     pub async fn connect<A: ToSocketAddrs>(addr: A) -> io::Result<Self> {
-        coop_step().await;
-        let reactor = crate::task::current_reactor()?;
-        let addrs: Vec<SocketAddr> = addr.to_socket_addrs()?.collect();
-        let mut last_err = None;
-        for addr in addrs {
-            match Self::connect_one(addr, &reactor).await {
-                Ok(stream) => return Ok(stream),
-                Err(e) => last_err = Some(e),
-            }
-        }
-        Err(last_err.unwrap_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "could not resolve to any addresses",
-            )
-        }))
+        Self::connect_with(addr, &SocketOpts::new()).await
     }
 
     /// Opens a non-blocking async TCP connection to `addr`, applying `opts`
@@ -434,13 +454,32 @@ impl AsyncTcpStream {
     ///
     /// A host name in `addr` is resolved with the blocking system resolver
     /// (`getaddrinfo`) on the runtime thread.
-    #[allow(unused_variables)]
     pub async fn connect_with<A: ToSocketAddrs>(addr: A, opts: &SocketOpts) -> io::Result<Self> {
-        todo!()
+        coop_step().await;
+        opts.validate(opts::Kind::Stream)?;
+        let reactor = crate::task::current_reactor()?;
+        let addrs: Vec<SocketAddr> = addr.to_socket_addrs()?.collect();
+        let mut last_err = None;
+        for addr in addrs {
+            match Self::connect_one(addr, opts, &reactor).await {
+                Ok(stream) => return Ok(stream),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "could not resolve to any addresses",
+            )
+        }))
     }
 
-    async fn connect_one(addr: SocketAddr, reactor: &Arc<Reactor>) -> io::Result<Self> {
-        let (stream, connected) = sys::connect_nonblocking(addr)?;
+    async fn connect_one(
+        addr: SocketAddr,
+        opts: &SocketOpts,
+        reactor: &Arc<Reactor>,
+    ) -> io::Result<Self> {
+        let (stream, connected) = sys::connect_nonblocking(addr, opts)?;
         // An in-progress connect is not ready until the OS reports it.
         let stream = Self::register(stream, Arc::clone(reactor), connected)?;
         if !connected {
@@ -493,6 +532,7 @@ impl AsyncTcpStream {
     /// Returns `Err(io::Error)` if called outside an active runtime.
     pub fn from_std(stream: std::net::TcpStream) -> io::Result<Self> {
         let reactor = crate::task::current_reactor()?;
+        sock::protect(handle(&stream))?;
         Self::register(stream, reactor, true)
     }
 
@@ -507,6 +547,16 @@ impl AsyncTcpStream {
         Ok(stream)
     }
 
+    fn poll_peek_ref(&self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let len = buf.len().min(MAX_IO_LEN);
+        self.reg
+            .poll_io(cx, Direction::Read, handle(self.io()), || {
+                self.io().peek(&mut buf[..len])
+            })
+    }
     fn poll_read_ref(&self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
@@ -634,14 +684,18 @@ impl AsyncTcpStream {
         self.io().set_nodelay(nodelay)
     }
 
-    /// Gets the value of the `IP_TTL` option on this socket.
+    /// Gets the value of the IPv4 TTL or IPv6 unicast hop limit on this socket.
     pub fn ttl(&self) -> io::Result<u32> {
-        self.io().ttl()
+        opts::get_ttl(handle(self.io()), self.local_addr()?.is_ipv6(), || {
+            self.io().ttl()
+        })
     }
 
-    /// Sets the value of the `IP_TTL` option on this socket.
+    /// Sets the value of the IPv4 TTL or IPv6 unicast hop limit on this socket.
     pub fn set_ttl(&self, ttl: u32) -> io::Result<()> {
-        self.io().set_ttl(ttl)
+        opts::ttl(handle(self.io()), self.local_addr()?.is_ipv6(), ttl, |v| {
+            self.io().set_ttl(v)
+        })
     }
 
     /// Gets the value of the `SO_ERROR` option on this socket.
@@ -654,68 +708,76 @@ impl AsyncTcpStream {
     ///
     /// Takes `&mut self` to uphold the single-reader waker invariant.
     /// Cancel-safe.
-    #[allow(unused_variables)]
     pub async fn peek(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        todo!()
+        poll_fn(|cx| self.poll_peek(cx, buf)).await
     }
 
     /// Polls for peeking bytes into `buf` without consuming them.
-    #[allow(unused_variables)]
     pub fn poll_peek(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
-        todo!()
+        self.poll_peek_ref(cx, buf)
     }
 
     /// Attempts a non-blocking peek without awaiting readiness.
-    #[allow(unused_variables)]
     pub fn try_peek(&self, buf: &mut [u8]) -> io::Result<usize> {
-        todo!()
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let len = buf.len().min(MAX_IO_LEN);
+        self.reg
+            .try_io(Direction::Read, || self.io().peek(&mut buf[..len]))
     }
 
     /// Gets whether `SO_KEEPALIVE` is enabled on this socket.
     pub fn keepalive(&self) -> io::Result<bool> {
-        todo!()
+        sock::get(handle(self.io()), sock::SOL, sock::KEEPALIVE).map(|v| v != 0)
     }
 
     /// Enables or disables `SO_KEEPALIVE` and optional probe timers on this
     /// socket.
-    #[allow(unused_variables)]
     pub fn set_keepalive(&self, keepalive: Option<TcpKeepalive>) -> io::Result<()> {
-        todo!()
+        sock::set_keepalive(handle(self.io()), keepalive)
     }
 
     /// Gets the `SO_LINGER` state of this socket: `Some(Duration::ZERO)` after
     /// [`set_zero_linger(true)`](Self::set_zero_linger), or `None` when off.
     pub fn linger(&self) -> io::Result<Option<Duration>> {
-        todo!()
+        sock::linger(handle(self.io()))
     }
 
     /// Enables or disables `SO_LINGER` with a zero timeout (abortive `RST` on
     /// close).
-    #[allow(unused_variables)]
     pub fn set_zero_linger(&self, on: bool) -> io::Result<()> {
-        todo!()
+        sock::set_zero_linger(handle(self.io()), on)
     }
 
     /// Gets the value of the `SO_RCVBUF` option in bytes.
     pub fn recv_buffer_size(&self) -> io::Result<usize> {
-        todo!()
+        sock::get(handle(self.io()), sock::SOL, sock::RCVBUF).map(|n| n as usize)
     }
 
     /// Sets the value of the `SO_RCVBUF` option in bytes (`1..=i32::MAX`).
-    #[allow(unused_variables)]
     pub fn set_recv_buffer_size(&self, bytes: usize) -> io::Result<()> {
-        todo!()
+        sock::set(
+            handle(self.io()),
+            sock::SOL,
+            sock::RCVBUF,
+            opts::buffer(bytes)?,
+        )
     }
 
     /// Gets the value of the `SO_SNDBUF` option in bytes.
     pub fn send_buffer_size(&self) -> io::Result<usize> {
-        todo!()
+        sock::get(handle(self.io()), sock::SOL, sock::SNDBUF).map(|n| n as usize)
     }
 
     /// Sets the value of the `SO_SNDBUF` option in bytes (`1..=i32::MAX`).
-    #[allow(unused_variables)]
     pub fn set_send_buffer_size(&self, bytes: usize) -> io::Result<()> {
-        todo!()
+        sock::set(
+            handle(self.io()),
+            sock::SOL,
+            sock::SNDBUF,
+            opts::buffer(bytes)?,
+        )
     }
 }
 
@@ -821,21 +883,18 @@ impl AsyncTcpReadHalf<'_> {
 
     /// Receives data from the stream without removing it from the receive
     /// queue. Cancel-safe.
-    #[allow(unused_variables)]
     pub async fn peek(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        todo!()
+        poll_fn(|cx| self.poll_peek(cx, buf)).await
     }
 
     /// Polls for peeking bytes into `buf` without consuming them.
-    #[allow(unused_variables)]
     pub fn poll_peek(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
-        todo!()
+        self.stream.poll_peek_ref(cx, buf)
     }
 
     /// Attempts a non-blocking peek without awaiting readiness.
-    #[allow(unused_variables)]
     pub fn try_peek(&self, buf: &mut [u8]) -> io::Result<usize> {
-        todo!()
+        self.stream.try_peek(buf)
     }
 
     /// Returns the local socket address of the underlying stream.
@@ -951,21 +1010,18 @@ impl AsyncTcpOwnedReadHalf {
 
     /// Receives data from the stream without removing it from the receive
     /// queue. Cancel-safe.
-    #[allow(unused_variables)]
     pub async fn peek(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        todo!()
+        poll_fn(|cx| self.poll_peek(cx, buf)).await
     }
 
     /// Polls for peeking bytes into `buf` without consuming them.
-    #[allow(unused_variables)]
     pub fn poll_peek(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
-        todo!()
+        self.stream.poll_peek_ref(cx, buf)
     }
 
     /// Attempts a non-blocking peek without awaiting readiness.
-    #[allow(unused_variables)]
     pub fn try_peek(&self, buf: &mut [u8]) -> io::Result<usize> {
-        todo!()
+        self.stream.try_peek(buf)
     }
 
     /// Returns the local socket address of the underlying stream.
@@ -1327,4 +1383,18 @@ mod tests_sigpipe {
             );
         }
     }
+}
+#[cfg(not(target_arch = "wasm32"))]
+fn each_addr<T>(
+    addr: impl ToSocketAddrs,
+    mut f: impl FnMut(SocketAddr) -> io::Result<T>,
+) -> io::Result<T> {
+    let mut last = opts::invalid();
+    for a in addr.to_socket_addrs()? {
+        match f(a) {
+            Ok(v) => return Ok(v),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
 }

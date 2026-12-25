@@ -1,9 +1,4 @@
-//! Windows socket FFI (Phase 2 G3 step 1: `WSAPoll` + `AF_UNIX` probe).
-//!
-//! At G3 this file holds only the minimal `AF_UNIX` + `WSAPoll` FFI needed by
-//! `tests::w0_probe_wsapoll_af_unix`. Full `SocketOpts` and Windows `AF_UNIX`
-//! implementations land at G4.
-
+//! Winsock socket creation, options, and AF_UNIX streams.
 #![allow(unsafe_code)]
 
 use std::ffi::c_void;
@@ -12,20 +7,19 @@ use std::net::TcpStream;
 use std::os::windows::io::{AsRawSocket, FromRawSocket, OwnedSocket, RawSocket};
 use std::path::Path;
 
+#[cfg(test)]
+use super::wsapoll::WsaPollFd;
 use super::wsapoll::{
-    WsaPollFd, HANDLE_FLAG_INHERIT, INVALID_SOCKET, SOCKET_ERROR, SOCK_STREAM, WSAEINPROGRESS,
-    WSAEINTR, WSAEINVAL, WSAEPROTOTYPE, WSAEWOULDBLOCK, WSA_FLAG_NO_HANDLE_INHERIT,
-    WSA_FLAG_OVERLAPPED,
+    HANDLE_FLAG_INHERIT, INVALID_SOCKET, SOCKET_ERROR, SOCK_STREAM, WSAEINPROGRESS, WSAEINTR,
+    WSAEINVAL, WSAEPROTOTYPE, WSAEWOULDBLOCK, WSA_FLAG_NO_HANDLE_INHERIT, WSA_FLAG_OVERLAPPED,
 };
 
 /// `AF_UNIX` address family (`winsock2.h` / `afunix.h`).
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const AF_UNIX: i32 = 1;
 
 /// Windows `SOCKADDR_UN` (`afunix.h`, `UNIX_PATH_MAX = 108`).
 #[repr(C)]
 #[derive(Clone, Copy)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct SockAddrUn {
     pub(crate) sun_family: u16,
     pub(crate) sun_path: [u8; 108],
@@ -56,6 +50,7 @@ unsafe extern "system" {
     fn listen(s: usize, backlog: i32) -> i32;
     fn accept(s: usize, addr: *mut c_void, addrlen: *mut i32) -> usize;
     fn connect(s: usize, name: *const c_void, namelen: i32) -> i32;
+    #[cfg(test)]
     fn WSAPoll(fdarray: *mut WsaPollFd, fds: u32, timeout: i32) -> i32;
     fn WSAGetLastError() -> i32;
 }
@@ -68,15 +63,13 @@ unsafe extern "system" {
     fn SetHandleInformation(handle: *mut c_void, mask: u32, flags: u32) -> i32;
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn last_wsa_error() -> i32 {
     // SAFETY: `WSAGetLastError` has no preconditions; it reads the calling
     // thread's last Winsock error code.
     unsafe { WSAGetLastError() }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-fn sockaddr_un_from_path(path: &Path) -> io::Result<(SockAddrUn, i32)> {
+pub(crate) fn sockaddr_un_from_path(path: &Path) -> io::Result<(SockAddrUn, i32)> {
     let s = path
         .to_str()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-UTF-8 Unix socket path"))?;
@@ -96,48 +89,18 @@ fn sockaddr_un_from_path(path: &Path) -> io::Result<(SockAddrUn, i32)> {
     Ok((addr, len))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-fn wsa_unix_socket(flags: u32) -> Result<OwnedSocket, i32> {
-    // SAFETY: integer arguments plus a null protocol-info pointer (`WSASocketW`
-    // uses the first matching provider for `AF_UNIX` / `SOCK_STREAM`); Winsock
-    // has already been initialized by the caller.
-    let raw = unsafe { WSASocketW(AF_UNIX, SOCK_STREAM, 0, std::ptr::null(), 0, flags) };
-    if raw == INVALID_SOCKET {
-        return Err(last_wsa_error());
-    }
-    // SAFETY: `raw` is a fresh, valid socket (`!= INVALID_SOCKET`) that nothing
-    // else owns; `OwnedSocket` takes sole ownership and closes it on drop.
-    Ok(unsafe { OwnedSocket::from_raw_socket(raw as RawSocket) })
+pub(crate) fn new_unix_stream_socket() -> io::Result<OwnedSocket> {
+    new(AF_UNIX, false)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-fn new_unix_stream_socket() -> io::Result<OwnedSocket> {
-    match wsa_unix_socket(WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT) {
-        Ok(socket) => Ok(socket),
-        Err(code) if code == WSAEINVAL || code == WSAEPROTOTYPE => {
-            let socket =
-                wsa_unix_socket(WSA_FLAG_OVERLAPPED).map_err(io::Error::from_raw_os_error)?;
-            // SAFETY: `socket` is open and borrowed for the duration of the
-            // call; a Winsock `SOCKET` is a kernel handle accepted by
-            // `SetHandleInformation`.
-            let ok = unsafe {
-                SetHandleInformation(
-                    socket.as_raw_socket() as usize as *mut c_void,
-                    HANDLE_FLAG_INHERIT,
-                    0,
-                )
-            };
-            if ok == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(socket)
-        }
-        Err(code) => Err(io::Error::from_raw_os_error(code)),
+pub(crate) fn bind_and_listen_unix(
+    stream: &TcpStream,
+    addr: &SockAddrUn,
+    namelen: i32,
+) -> io::Result<()> {
+    if !(2..=std::mem::size_of::<SockAddrUn>() as i32).contains(&namelen) {
+        return Err(io::ErrorKind::InvalidInput.into());
     }
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-fn bind_and_listen_unix(stream: &TcpStream, addr: &SockAddrUn, namelen: i32) -> io::Result<()> {
     let sock = usize::try_from(stream.as_raw_socket())
         .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     // SAFETY: `sock` is an open socket owned by `stream`; `addr` is an
@@ -154,8 +117,7 @@ fn bind_and_listen_unix(stream: &TcpStream, addr: &SockAddrUn, namelen: i32) -> 
     Ok(())
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-fn accept_unix(listener: &TcpStream) -> io::Result<TcpStream> {
+pub(crate) fn accept_unix(listener: &TcpStream) -> io::Result<TcpStream> {
     let sock = usize::try_from(listener.as_raw_socket())
         .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     let mut peer = SockAddrUn {
@@ -178,15 +140,18 @@ fn accept_unix(listener: &TcpStream) -> io::Result<TcpStream> {
     // SAFETY: `raw` is a newly accepted socket (`!= INVALID_SOCKET`) that
     // nothing else owns; `OwnedSocket` takes sole ownership.
     let owned = unsafe { OwnedSocket::from_raw_socket(raw as RawSocket) };
+    clear_inherit(&owned)?;
     Ok(TcpStream::from(owned))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-fn connect_unix_nonblocking(
+pub(crate) fn connect_unix_nonblocking(
     stream: &TcpStream,
     addr: &SockAddrUn,
     namelen: i32,
 ) -> io::Result<bool> {
+    if !(2..=std::mem::size_of::<SockAddrUn>() as i32).contains(&namelen) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     let sock = usize::try_from(stream.as_raw_socket())
         .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     // SAFETY: `sock` is an open socket owned by `stream`; `addr` is an
@@ -202,7 +167,7 @@ fn connect_unix_nonblocking(
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn wsa_poll_fds(fds: &mut [WsaPollFd], timeout_ms: i32) -> io::Result<usize> {
     let count = u32::try_from(fds.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many poll descriptors"))?;
@@ -219,6 +184,255 @@ fn wsa_poll_fds(fds: &mut [WsaPollFd], timeout_ms: i32) -> io::Result<usize> {
         return Err(io::Error::from_raw_os_error(last_wsa_error()));
     }
     Ok(rc as usize)
+}
+
+pub(crate) const INET6: i32 = 23;
+pub(crate) const SOL: i32 = 65535;
+pub(crate) const REUSEADDR: i32 = 4;
+
+pub(crate) const KEEPALIVE: i32 = 8;
+pub(crate) const RCVBUF: i32 = 4098;
+pub(crate) const SNDBUF: i32 = 4097;
+pub(crate) const V6ONLY: i32 = 27;
+pub(crate) const HOPS: i32 = 4;
+
+use super::Handle;
+use crate::net::TcpKeepalive;
+use std::time::Duration;
+#[link(name = "ws2_32")]
+// SAFETY: socket handles and socklen_t match the platform socket ABI.
+unsafe extern "system" {
+    fn setsockopt(fd: usize, level: i32, key: i32, value: *const c_void, len: i32) -> i32;
+    fn getsockopt(fd: usize, level: i32, key: i32, value: *mut c_void, len: *mut i32) -> i32;
+    fn WSAIoctl(
+        s: usize,
+        code: u32,
+        input: *const c_void,
+        size: u32,
+        output: *mut c_void,
+        capacity: u32,
+        written: *mut u32,
+        overlapped: *mut c_void,
+        callback: *mut c_void,
+    ) -> i32;
+}
+
+fn check(rc: i32) -> io::Result<()> {
+    if rc < 0 {
+        Err(io::Error::from_raw_os_error(last_wsa_error()))
+    } else {
+        Ok(())
+    }
+}
+
+pub(crate) fn bind_socket(h: Handle<'_>, addr: &[u8]) -> io::Result<()> {
+    // SAFETY: h is live and the kernel reads at most the supplied slice length.
+    check(unsafe {
+        bind(
+            h.as_raw_socket() as usize,
+            addr.as_ptr().cast(),
+            addr.len() as _,
+        )
+    })
+}
+
+pub(crate) fn listen_socket(h: Handle<'_>, backlog: i32) -> io::Result<()> {
+    // SAFETY: the handle stays open through this scalar-only call.
+    check(unsafe { listen(h.as_raw_socket() as usize, backlog) })
+}
+
+pub(crate) fn connect_socket(h: Handle<'_>, addr: &[u8]) -> io::Result<bool> {
+    // SAFETY: h is borrowed, and the OS copies the address within this call.
+    let rc = unsafe {
+        connect(
+            h.as_raw_socket() as usize,
+            addr.as_ptr().cast(),
+            addr.len() as _,
+        )
+    };
+    if rc == 0 {
+        return Ok(true);
+    }
+    let e = io::Error::from_raw_os_error(last_wsa_error());
+    match e.raw_os_error() {
+        Some(WSAEWOULDBLOCK | WSAEINPROGRESS | WSAEINTR) => Ok(false),
+        _ => Err(e),
+    }
+}
+
+fn set_words(h: Handle<'_>, level: i32, key: i32, words: &[i32]) -> io::Result<()> {
+    // SAFETY: the initialized integer array covers the exact byte count passed.
+    check(unsafe {
+        setsockopt(
+            h.as_raw_socket() as usize,
+            level,
+            key,
+            words.as_ptr().cast(),
+            std::mem::size_of_val(words) as _,
+        )
+    })
+}
+
+pub(crate) fn set(h: Handle<'_>, level: i32, key: i32, v: i32) -> io::Result<()> {
+    set_words(h, level, key, &[v])
+}
+
+fn get_words<const N: usize>(h: Handle<'_>, level: i32, key: i32) -> io::Result<[i32; N]> {
+    let mut value = [0i32; N];
+    let mut len = std::mem::size_of_val(&value) as i32;
+    // SAFETY: len describes writable, exclusively borrowed storage. All bit patterns are valid.
+    check(unsafe {
+        getsockopt(
+            h.as_raw_socket() as usize,
+            level,
+            key,
+            value.as_mut_ptr().cast(),
+            &mut len,
+        )
+    })?;
+    if len as usize != std::mem::size_of_val(&value) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(value)
+}
+
+pub(crate) fn get(h: Handle<'_>, level: i32, key: i32) -> io::Result<i32> {
+    Ok(get_words::<1>(h, level, key)?[0])
+}
+
+pub(crate) fn linger(h: Handle<'_>) -> io::Result<Option<Duration>> {
+    let v = get(h, SOL, 0x80)? as u32;
+    let (on, seconds) = (v & 65535, v >> 16);
+    Ok((on != 0).then(|| Duration::from_secs(seconds as u64)))
+}
+
+pub(crate) fn set_zero_linger(h: Handle<'_>, on: bool) -> io::Result<()> {
+    set(h, SOL, 0x80, on.into())
+}
+
+/// Calls `WSASocketW` for a socket with `flags`, adopting the result.
+fn wsa_socket(family: i32, udp: bool, flags: u32) -> Result<OwnedSocket, i32> {
+    // SAFETY: plain integer arguments plus a null protocol-info pointer,
+    // which `WSASocketW` documents as "use the first matching provider";
+    // Winsock is initialized because a runtime (and thus the std wake socket
+    // pair) exists.
+    let raw = unsafe {
+        WSASocketW(
+            family,
+            if udp { 2 } else { SOCK_STREAM },
+            if family == AF_UNIX {
+                0
+            } else if udp {
+                17
+            } else {
+                6
+            },
+            std::ptr::null(),
+            0,
+            flags,
+        )
+    };
+    if raw == INVALID_SOCKET {
+        // SAFETY: `WSAGetLastError` has no preconditions.
+        return Err(unsafe { WSAGetLastError() });
+    }
+    // SAFETY: `raw` is a fresh, valid socket (checked `!= INVALID_SOCKET`)
+    // that nothing else owns; `OwnedSocket` takes sole ownership and closes
+    // it on every later error path.
+    Ok(unsafe { OwnedSocket::from_raw_socket(raw as RawSocket) })
+}
+
+/// Creates a socket that child processes do not inherit, exactly as std
+/// does (`library/std/src/sys/net/connection/socket/windows.rs`, `Socket::new`):
+/// `WSA_FLAG_NO_HANDLE_INHERIT` first, and on systems that reject the flag
+/// (`WSAEINVAL` / `WSAEPROTOTYPE`) a socket without it whose handle
+/// inheritance is cleared with `SetHandleInformation`.
+pub(crate) fn new(family: i32, udp: bool) -> io::Result<OwnedSocket> {
+    match wsa_socket(
+        family,
+        udp,
+        WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT,
+    ) {
+        Ok(socket) => Ok(socket),
+        Err(code) if code == WSAEINVAL || code == WSAEPROTOTYPE => {
+            let socket = wsa_socket(family, udp, WSA_FLAG_OVERLAPPED)
+                .map_err(io::Error::from_raw_os_error)?;
+            clear_inherit(&socket)?;
+            Ok(socket)
+        }
+        Err(code) => Err(io::Error::from_raw_os_error(code)),
+    }
+}
+
+/// Clears `HANDLE_FLAG_INHERIT` on `socket` (std's `set_no_inherit`).
+fn clear_inherit(socket: &OwnedSocket) -> io::Result<()> {
+    // SAFETY: `socket` is open and borrowed for the duration of the call; a
+    // Winsock `SOCKET` is a kernel handle that `SetHandleInformation` accepts
+    // (std does the same in `OwnedSocket::set_no_inherit`).
+    let ok = unsafe {
+        SetHandleInformation(
+            socket.as_raw_socket() as usize as *mut c_void,
+            HANDLE_FLAG_INHERIT,
+            0,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+pub(crate) fn protect(_: Handle<'_>) -> io::Result<()> {
+    Ok(())
+}
+
+fn ioctl(h: Handle<'_>, code: u32, data: &[u32]) -> io::Result<()> {
+    let mut written = 0;
+    // SAFETY: the initialized input covers the given byte size and written is
+    // exclusive. With no overlapped pointer or callback the call is synchronous.
+    check(unsafe {
+        WSAIoctl(
+            h.as_raw_socket() as usize,
+            code,
+            data.as_ptr().cast(),
+            std::mem::size_of_val(data) as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut written,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    })
+}
+
+pub(crate) fn udp_init(h: Handle<'_>) -> io::Result<()> {
+    ioctl(h, 0x9800000c, &[0])?;
+    ioctl(h, 0x9800000f, &[0])
+}
+
+pub(crate) fn set_keepalive(h: Handle<'_>, ka: Option<TcpKeepalive>) -> io::Result<()> {
+    if let Some(k) = ka {
+        k.validate()?;
+    }
+    set(h, SOL, KEEPALIVE, ka.is_some().into())?;
+    if let Some(k) = ka {
+        if k.idle.is_some() || k.interval.is_some() {
+            let millis = |t: Duration| t.as_nanos().div_ceil(1_000_000) as u32;
+            ioctl(
+                h,
+                0x98000004,
+                &[
+                    1,
+                    millis(k.idle.unwrap_or(Duration::from_secs(7200))),
+                    millis(k.interval.unwrap_or(Duration::from_secs(1))),
+                ],
+            )?;
+        }
+        if let Some(n) = k.retries {
+            set(h, 6, 16, n as i32)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -266,6 +480,19 @@ mod tests {
         let (addr, namelen) = sockaddr_un_from_path(&guard.0).expect("build SOCKADDR_UN");
 
         let listener = TcpStream::from(new_unix_stream_socket().expect("create AF_UNIX listener"));
+        let oversized = std::mem::size_of::<SockAddrUn>() as i32 + 1;
+        assert_eq!(
+            bind_and_listen_unix(&listener, &addr, oversized)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            connect_unix_nonblocking(&listener, &addr, oversized)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
         bind_and_listen_unix(&listener, &addr, namelen).expect("bind + listen AF_UNIX");
         listener
             .set_nonblocking(true)
@@ -481,7 +708,7 @@ mod tests {
     }
 
     /// Test 21 (Windows side): every Phase 2 socket handle must be
-    /// non-inheritable (`HANDLE_FLAG_INHERIT == 0`). Fails against G3 stubs.
+    /// non-inheritable (`HANDLE_FLAG_INHERIT == 0`).
     #[test]
     fn p2_21_windows_phase2_sockets_are_not_inheritable() {
         use crate::net::{
@@ -518,5 +745,63 @@ mod tests {
             assert_eq!(inherit_flag(&unix_accepted), 0);
             assert_eq!(inherit_flag(&unix_client), 0);
         });
+    }
+}
+
+#[cfg(test)]
+mod inheritance_tests {
+    //! Windows-only checks of handle inheritance, which the public API cannot
+    //! observe without spawning child processes.
+
+    use super::*;
+    use std::net::{Ipv4Addr, TcpListener};
+
+    // SAFETY: matches `BOOL GetHandleInformation(HANDLE, LPDWORD)` from
+    // `kernel32` (`BOOL` is `i32`, `LPDWORD` a `*mut u32`), as declared by
+    // `windows-sys`; the test passes an open handle and a valid out pointer.
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetHandleInformation(handle: *mut c_void, flags: *mut u32) -> i32;
+    }
+
+    fn inherit_flag(socket: &impl AsRawSocket) -> u32 {
+        let mut flags = 0u32;
+        // SAFETY: `socket` is open for the duration of the call, and `flags`
+        // is a valid, writable `u32` on this stack frame.
+        let ok = unsafe {
+            GetHandleInformation(socket.as_raw_socket() as usize as *mut c_void, &mut flags)
+        };
+        assert_ne!(
+            ok,
+            0,
+            "GetHandleInformation failed: {}",
+            io::Error::last_os_error()
+        );
+        flags & HANDLE_FLAG_INHERIT
+    }
+
+    /// A std listener: initializes Winsock and gives `connect` a target.
+    fn listener() -> TcpListener {
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap()
+    }
+
+    #[test]
+    fn connect_socket_is_not_inheritable() {
+        let listener = listener();
+        let (stream, _) =
+            super::super::connect_nonblocking(listener.local_addr().unwrap(), &Default::default())
+                .unwrap();
+        assert_eq!(inherit_flag(&stream), 0);
+    }
+
+    #[test]
+    fn fallback_clears_inheritance_of_a_plain_socket() {
+        let _winsock = listener();
+        // Without `WSA_FLAG_NO_HANDLE_INHERIT` a socket is inheritable, which
+        // is what this check would catch in `connect_nonblocking`.
+        let socket = wsa_socket(2, false, WSA_FLAG_OVERLAPPED).unwrap();
+        assert_eq!(inherit_flag(&socket), HANDLE_FLAG_INHERIT);
+        clear_inherit(&socket).unwrap();
+        assert_eq!(inherit_flag(&socket), 0);
     }
 }

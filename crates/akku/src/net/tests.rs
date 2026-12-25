@@ -1532,6 +1532,84 @@ fn poll_accept_with_many_distinct_wakers_wakes_every_one() {
     });
 }
 
+#[cfg(unix)]
+#[test]
+fn g5_adopted_listener_preserves_replacement() {
+    watchdog(|| {
+        run(async {
+            let dir = TempSocketDir::new("adopt-l");
+            let path = dir.path("original");
+            let original = std::os::unix::net::UnixListener::bind(&path).unwrap();
+            std::fs::rename(&path, dir.path("moved")).unwrap();
+            let _replacement = std::os::unix::net::UnixListener::bind(&path).unwrap();
+            let adopted = AsyncUnixListener::from_std(original).unwrap();
+            let result = adopted.set_unlink_on_drop(true);
+            drop(adopted);
+            assert!(path.exists());
+            assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidInput);
+        })
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn g5_adopted_datagram_preserves_replacement() {
+    watchdog(|| {
+        run(async {
+            let dir = TempSocketDir::new("adopt-d");
+            let path = dir.path("original");
+            let original = std::os::unix::net::UnixDatagram::bind(&path).unwrap();
+            std::fs::rename(&path, dir.path("moved")).unwrap();
+            let _replacement = std::os::unix::net::UnixDatagram::bind(&path).unwrap();
+            let adopted = AsyncUnixDatagram::from_std(original).unwrap();
+            let result = adopted.set_unlink_on_drop(true);
+            drop(adopted);
+            assert!(path.exists());
+            assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidInput);
+        })
+    });
+}
+
+#[test]
+fn g5_accept_uses_updated_listener_ttl() {
+    watchdog(|| {
+        run(async {
+            let listener = AsyncTcpListener::bind_with(loopback_v4(), &SocketOpts::new().ttl(42))
+                .await
+                .unwrap();
+            listener.set_ttl(43).unwrap();
+            let _client = AsyncTcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            assert_eq!(stream.ttl().unwrap(), 43);
+        })
+    });
+}
+
+#[test]
+fn g5_invalid_connect_with_yields_to_sibling() {
+    watchdog(|| {
+        run(async {
+            let turns = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let sibling = spawn_turn_counter(&turns, &stop);
+            let opts = SocketOpts::new().ttl(0);
+            let start = turns.load(Ordering::SeqCst);
+            for _ in 0..10_000 {
+                let err = AsyncTcpStream::connect_with(loopback_v4(), &opts)
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            }
+            let end = turns.load(Ordering::SeqCst);
+            stop.store(true, Ordering::SeqCst);
+            sibling.await.unwrap();
+            assert!(end > start);
+        })
+    });
+}
+
 #[test]
 fn immediate_connect_error_loop_does_not_starve_siblings() {
     watchdog(|| {
@@ -2060,6 +2138,8 @@ fn p2_10_udp_size_limits_emsgsize() {
             // 70,000 bytes exceeds IPv4 UDP maximum (65,507) on every OS.
             let huge = vec![0xABu8; 70_000];
             let err = tx.send_to(&huge, rx_addr).await.unwrap_err();
+            #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+            let _ = err;
             #[cfg(target_os = "linux")]
             assert_eq!(
                 err.raw_os_error(),
@@ -2107,7 +2187,12 @@ fn p2_10_udp_size_limits_emsgsize() {
 fn p2_11_udp_multicast_and_broadcast_options_and_errors() {
     watchdog(|| {
         run(async {
-            let sock = AsyncUdpSocket::bind(loopback_v4()).await.unwrap();
+            let sock = AsyncUdpSocket::bind_with(loopback_v4(), &SocketOpts::new().broadcast(true))
+                .await
+                .unwrap();
+            assert!(sock.broadcast().unwrap());
+            sock.set_broadcast(false).unwrap();
+            assert!(!sock.broadcast().unwrap());
 
             sock.set_broadcast(true).unwrap();
             assert!(sock.broadcast().unwrap());
@@ -2137,7 +2222,12 @@ fn p2_11_udp_multicast_and_broadcast_options_and_errors() {
                 .is_err());
 
             if std::net::UdpSocket::bind("[::1]:0").is_ok() {
-                let v6 = AsyncUdpSocket::bind("[::1]:0").await.unwrap();
+                let v6 = AsyncUdpSocket::bind_with("[::1]:0", &SocketOpts::new().ttl(42))
+                    .await
+                    .unwrap();
+                assert_eq!(v6.ttl().unwrap(), 42);
+                v6.set_ttl(43).unwrap();
+                assert_eq!(v6.ttl().unwrap(), 43);
                 v6.set_multicast_loop_v6(false).unwrap();
                 assert!(!v6.multicast_loop_v6().unwrap());
                 v6.set_multicast_loop_v6(true).unwrap();
@@ -2490,9 +2580,9 @@ fn p2_19_unix_stream_full_backlog_nonblocking_and_sibling_runs() {
 
             let mut clients = Vec::new();
             let mut full_err = None;
-            let mut first_poll_pending = false;
 
             for _ in 0..4096 {
+                let mut first_poll_pending = false;
                 let mut fut = pin!(AsyncUnixStream::connect(&path));
                 let outcome = match poll_once(&mut fut).await {
                     Some(res) => res,
@@ -2514,6 +2604,8 @@ fn p2_19_unix_stream_full_backlog_nonblocking_and_sibling_runs() {
             }
 
             let (err, saw_pending) = full_err.expect("backlog must eventually saturate");
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let _ = (err, saw_pending);
             #[cfg(target_os = "linux")]
             {
                 assert_eq!(err.kind(), ErrorKind::WouldBlock, "got {err:?}");
@@ -3218,6 +3310,8 @@ fn p2_26_unix_datagram_size_limit_2048_macos_vs_linux() {
         run(async {
             let (tx, rx) = AsyncUnixDatagram::pair().unwrap();
             let big = pseudo_random_bytes(4_096, 26);
+            #[cfg(target_os = "macos")]
+            let _keep_receiver_open = &rx;
 
             #[cfg(target_os = "macos")]
             {
