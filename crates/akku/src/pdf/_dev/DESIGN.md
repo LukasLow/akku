@@ -1,7 +1,7 @@
 # pdf — design record
 
 Status: G1 proposal (2026-12-12), written from the consumer side (agentkit). Nothing is implemented. Target release:
-**0.0.3**. G2 (research + public API) and later gates follow on `lib/pdf` per `.agents/workflows/NewLib.md`.
+**0.0.4**. G2 (research + public API) and later gates follow on `lib/pdf` per `.agents/workflows/NewLib.md`.
 
 ## Purpose
 
@@ -29,8 +29,9 @@ Reading:
 1. Open a document from `&[u8]`: classic xref tables, xref streams, object streams, hybrid files, incremental updates
    (newest revision wins), and a **repair mode** that rebuilds the xref by scanning for `n g obj` when it is broken.
 2. Page tree with inherited attributes: `MediaBox`, `CropBox`, `Rotate`, `UserUnit`, resources.
-3. Stream filters: `FlateDecode` (via `akku::archive` inflate) with PNG/TIFF predictors, `ASCIIHexDecode`,
-   `ASCII85Decode`, `LZWDecode`, `RunLengthDecode`; `DCTDecode`/`JPXDecode` passed through as raw bytes.
+3. Stream filters: `FlateDecode` (zlib wrapper parsed in `pdf`, raw DEFLATE via
+   `akku::archive::deflate::inflate`, Adler-32 via `akku::archive::checksum`) with PNG/TIFF predictors,
+   `ASCIIHexDecode`, `ASCII85Decode`, `LZWDecode`, `RunLengthDecode`; `DCTDecode`/`JPXDecode` passed through as raw bytes.
 4. **Text with geometry:** a content-stream interpreter (graphics state, `cm`, text matrix, `Tj`/`TJ`/`'`/`"`,
    `Tc`/`Tw`/`Tz`/`TL`/`Ts`, `q`/`Q`) that yields glyph runs with Unicode text, font name, font size in user space,
    bold/italic hints, and a bounding box in page space. Unicode comes from `ToUnicode` CMaps, standard encodings
@@ -45,8 +46,9 @@ Reading:
 8. AcroForm fields: fully qualified name, type (text, checkbox, radio, choice, signature), value, options, flags,
    widget rectangles with their pages.
 9. Document info dictionary, raw XMP metadata, embedded files (for example ZUGFeRD/XRechnung XML), outline, links.
-10. Encryption: detect and report. Decrypting with an empty user password (RC4/AES-128/AES-256) is a G2 question,
-    because it touches `akku::crypto`.
+10. Encryption: detect and report (`Error::Encrypted` with filter, `V`, `R`). Decrypting, even with an empty user
+    password (RC4/AES-128/AES-256, MD5/SHA-256 key derivation), is deferred: `akku::crypto` does not exist yet, and
+    AGENTS.md rule 10 forbids from-scratch crypto. It becomes a follow-up once `akku::crypto` ships (`_dev/TODO.md`).
 
 Writing (always as an incremental update unless a new document is built):
 1. **Incremental update writer:** new and changed objects are appended with a new xref section and trailer (`Prev`).
@@ -115,14 +117,14 @@ Prior art to study in G2 (sources and line references follow in §References at 
 
 - **native**, zero external crates, zero `unsafe`, no OS access: pure functions over bytes. Tier 1 platforms and
   `wasm32` work without special cases.
-- Internal: `akku::archive` (DEFLATE inflate/deflate), `akku::bytes` if useful; `akku::crypto` only if G2 decides to
-  decrypt empty-password files.
+- Internal: `akku::archive` (raw DEFLATE `deflate`/`inflate` with an output cap, Adler-32), `akku::bytes` if useful.
+  No `akku::crypto` dependency in v1 (the module does not exist yet; see Reading 10).
 - Data: standard-14 font metrics and the Adobe Glyph List as generated Rust tables. GUESS: the Adobe Core14 AFM
   license permits redistribution with its notice; G2 must confirm it and add the notice to `THIRD_PARTY_LICENSES`.
 
 ## Suggested delivery
 
-Two PRs on `lib/pdf`, both for 0.0.3 if the gates allow:
+Two PRs on `lib/pdf`, targeting 0.0.4 if the gates allow:
 
 - **PR-A (read):** object model, parser + repair, filters, page tree, text runs/lines/blocks with geometry, vector
   geometry, image placements, AcroForm read, metadata/attachments read, limits.
