@@ -1,22 +1,25 @@
-#![cfg(feature = "http")]
-
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::thread;
 use std::time::Duration;
 
 use akku::http::client::{Client, ClientError};
+#[cfg(all(feature = "http", feature = "test"))]
 use akku::http::{
-    ok_html, ok_json_raw, ok_text, redirect, status_text, App, Headers, Method, Path, Request,
-    Response, ResponseBuilder, StatusCode,
+    ok_html, ok_json_raw, ok_text, redirect, status_text, App, Path, Request, Response,
+    ResponseBuilder,
 };
+use akku::http::{Headers, Method, StatusCode};
+#[cfg(all(feature = "http", feature = "test"))]
 use akku::test::TestServer;
 
+#[cfg(all(feature = "http", feature = "test"))]
 #[akku::http::get("/hello/{name}")]
 async fn hello(Path(name): Path<String>) -> Response {
     ok_text(format!("hello {name}"))
 }
 
+#[cfg(all(feature = "http", feature = "test"))]
 #[akku::http::post("/echo")]
 async fn echo_post(req: Request) -> Response {
     let ct = req
@@ -34,6 +37,7 @@ async fn echo_post(req: Request) -> Response {
         .text(format!("POST:{body}"))
 }
 
+#[cfg(all(feature = "http", feature = "test"))]
 #[akku::http::put("/items/{id}")]
 async fn update_item(Path(id): Path<u64>, req: Request) -> Response {
     let bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024)
@@ -43,6 +47,7 @@ async fn update_item(Path(id): Path<u64>, req: Request) -> Response {
     ok_text(format!("PUT:{id}:{body}"))
 }
 
+#[cfg(all(feature = "http", feature = "test"))]
 #[akku::http::patch("/items/{id}")]
 async fn patch_item(Path(id): Path<u64>, req: Request) -> Response {
     let bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024)
@@ -52,11 +57,13 @@ async fn patch_item(Path(id): Path<u64>, req: Request) -> Response {
     ok_text(format!("PATCH:{id}:{body}"))
 }
 
+#[cfg(all(feature = "http", feature = "test"))]
 #[akku::http::delete("/items/{id}")]
 async fn delete_item(Path(id): Path<u64>) -> Response {
     ResponseBuilder::new(StatusCode::OK).text(format!("DELETE:{id}"))
 }
 
+#[cfg(all(feature = "http", feature = "test"))]
 #[akku::http::get("/inspect")]
 async fn inspect_req(req: Request) -> Response {
     let query = req.uri().query().unwrap_or("").to_string();
@@ -88,46 +95,55 @@ async fn inspect_req(req: Request) -> Response {
         ))
 }
 
+#[cfg(all(feature = "http", feature = "test"))]
 #[akku::http::get("/html")]
 async fn html_page() -> Response {
     ok_html("<p>hi</p>")
 }
 
+#[cfg(all(feature = "http", feature = "test"))]
 #[akku::http::get("/json")]
 async fn json_page() -> Response {
     ok_json_raw(r#"{"ok":true}"#)
 }
 
+#[cfg(all(feature = "http", feature = "test"))]
 #[akku::http::post("/redir-302")]
 async fn redir_302() -> Response {
     redirect(StatusCode::FOUND, "/redir-target")
 }
 
+#[cfg(all(feature = "http", feature = "test"))]
 #[akku::http::post("/redir-307")]
 async fn redir_307() -> Response {
     redirect(StatusCode::TEMPORARY_REDIRECT, "/echo")
 }
 
+#[cfg(all(feature = "http", feature = "test"))]
 #[akku::http::get("/nested/start")]
 async fn redir_relative() -> Response {
     redirect(StatusCode::SEE_OTHER, "../redir-target")
 }
 
+#[cfg(all(feature = "http", feature = "test"))]
 #[akku::http::get("/redir-target")]
 async fn redir_target() -> Response {
     ok_text("landed-get")
 }
 
+#[cfg(all(feature = "http", feature = "test"))]
 #[akku::http::get("/loop-a")]
 async fn loop_a() -> Response {
     redirect(StatusCode::FOUND, "/loop-b")
 }
 
+#[cfg(all(feature = "http", feature = "test"))]
 #[akku::http::get("/loop-b")]
 async fn loop_b() -> Response {
     redirect(StatusCode::FOUND, "/loop-a")
 }
 
+#[cfg(all(feature = "http", feature = "test"))]
 #[akku::http::get("/missing")]
 async fn missing() -> Response {
     status_text(StatusCode::NOT_FOUND, "no such item")
@@ -178,6 +194,7 @@ fn core_http_types_method_status_and_headers() {
     assert!(!headers.contains("x-foo"));
 }
 
+#[cfg(all(feature = "http", feature = "test"))]
 #[test]
 fn server_routing_nest_merge_and_client_crud_headers_query() {
     let nested_api = App::new()
@@ -299,6 +316,7 @@ fn server_routing_nest_merge_and_client_crud_headers_query() {
     }
 }
 
+#[cfg(all(feature = "http", feature = "test"))]
 #[test]
 fn client_redirects_302_307_relative_and_limit() {
     let app = App::new()

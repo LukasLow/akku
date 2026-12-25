@@ -2782,3 +2782,236 @@ fn item15_poll_reserve_wake_only_vs_fifo_reserve() {
         };
     }
 }
+
+#[test]
+fn channel_close_waits_for_outstanding_permits() {
+    let (tx, rx) = channel::bounded(2);
+    let send = tx.try_reserve().unwrap();
+    let unused = tx.try_reserve().unwrap();
+    assert!(rx.close());
+    assert_eq!(rx.try_recv(), Err(channel::TryRecvError::Empty));
+    send.send(42);
+    assert_eq!(rx.try_recv(), Ok(42));
+    let waker = CountingWaker::new();
+    let mut next = pin!(rx.recv());
+    assert!(poll_once(next.as_mut(), &waker).is_pending());
+    drop(unused);
+    assert_eq!(waker.count(), 1);
+    assert_eq!(
+        poll_once(next.as_mut(), &waker),
+        Poll::Ready(Err(channel::RecvError))
+    );
+}
+
+#[test]
+fn rendezvous_revokes_newest_claim_and_restores_fifo() {
+    let (tx, rx) = channel::bounded(0);
+    let mut first = pin!(rx.recv());
+    let mut second = pin!(rx.recv());
+    let mut third = pin!(rx.recv());
+    let mut withdrawn = Box::pin(tx.send(1));
+    let mut retained = pin!(tx.send(2));
+    assert!(poll_noop(first.as_mut()).is_pending());
+    assert!(poll_noop(second.as_mut()).is_pending());
+    assert!(poll_noop(third.as_mut()).is_pending());
+    assert!(poll_noop(withdrawn.as_mut()).is_pending());
+    assert!(poll_noop(retained.as_mut()).is_pending());
+    drop(withdrawn);
+    assert!(poll_noop(second.as_mut()).is_pending());
+    assert_eq!(poll_noop(first.as_mut()), Poll::Ready(Ok(2)));
+    assert_eq!(poll_noop(retained.as_mut()), Poll::Ready(Ok(())));
+    let mut last = pin!(tx.send(3));
+    assert!(poll_noop(last.as_mut()).is_pending());
+    assert!(poll_noop(third.as_mut()).is_pending());
+    assert_eq!(poll_noop(second.as_mut()), Poll::Ready(Ok(3)));
+    assert_eq!(poll_noop(last.as_mut()), Poll::Ready(Ok(())));
+}
+
+#[test]
+fn semaphore_max_counts_held_permits_and_recovers_after_overflow() {
+    let sem = Semaphore::new(Semaphore::MAX_PERMITS);
+    let held = sem.try_acquire().unwrap();
+    assert!(panic::catch_unwind(|| sem.add_permits(1)).is_err());
+    held.forget();
+    sem.add_permits(1);
+    assert_eq!(sem.available_permits(), Semaphore::MAX_PERMITS);
+}
+
+fn receive_with_panicking_sender(capacity: usize) {
+    for asynchronous in [false, true] {
+        let (tx, rx) = channel::bounded(capacity);
+        if capacity == 1 {
+            tx.try_send(10).unwrap();
+        }
+        let mut send = pin!(tx.send(20));
+        let bad = Waker::from(Arc::new(PanickingWaker));
+        assert!(send
+            .as_mut()
+            .poll(&mut Context::from_waker(&bad))
+            .is_pending());
+        let first = if asynchronous {
+            let Poll::Ready(Ok(value)) = poll_noop(pin!(rx.recv())) else {
+                panic!("message must be ready");
+            };
+            value
+        } else {
+            rx.try_recv().unwrap()
+        };
+        assert_eq!(first, if capacity == 0 { 20 } else { 10 });
+        assert_eq!(poll_noop(send.as_mut()), Poll::Ready(Ok(())));
+        if capacity == 1 {
+            assert_eq!(rx.try_recv(), Ok(20));
+        }
+        assert_eq!(rx.try_recv(), Err(channel::TryRecvError::Empty));
+    }
+}
+
+#[test]
+fn rendezvous_retains_message_on_panicking_sender_wake() {
+    receive_with_panicking_sender(0);
+}
+
+#[test]
+fn buffered_retains_message_on_panicking_sender_wake() {
+    receive_with_panicking_sender(1);
+}
+
+#[test]
+fn oneshot_closed_wakes_on_panicking_receiver_waker_drop() {
+    struct PanicOnDrop(Arc<AtomicBool>);
+    impl Wake for PanicOnDrop {
+        fn wake(self: Arc<Self>) {
+            drop(self);
+        }
+    }
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+            panic!("receiver waker dropped");
+        }
+    }
+
+    let (mut tx, mut rx) = oneshot::channel::<()>();
+    let mut closed = pin!(tx.closed());
+    let count = CountingWaker::new();
+    assert!(poll_once(closed.as_mut(), &count).is_pending());
+    let dropped = Arc::new(AtomicBool::new(false));
+    let bad = Waker::from(Arc::new(PanicOnDrop(dropped.clone())));
+    assert!(Pin::new(&mut rx)
+        .poll(&mut Context::from_waker(&bad))
+        .is_pending());
+    drop(bad);
+    rx.close();
+    assert!(dropped.load(Ordering::SeqCst));
+    assert_eq!(count.count(), 1);
+    assert_eq!(poll_noop(closed.as_mut()), Poll::Ready(()));
+}
+
+#[test]
+fn channel_close_wakes_later_senders_after_panicking_wake() {
+    let (tx, rx) = channel::bounded(0);
+    let mut first = pin!(tx.send(1));
+    let mut second = pin!(tx.send(2));
+    let bad = Waker::from(Arc::new(PanickingWaker));
+    let count = CountingWaker::new();
+    assert!(first
+        .as_mut()
+        .poll(&mut Context::from_waker(&bad))
+        .is_pending());
+    assert!(poll_once(second.as_mut(), &count).is_pending());
+    drop(rx);
+    assert_eq!(count.count(), 1);
+    assert_eq!(
+        poll_noop(first.as_mut()),
+        Poll::Ready(Err(channel::SendError(1)))
+    );
+    assert_eq!(
+        poll_noop(second.as_mut()),
+        Poll::Ready(Err(channel::SendError(2)))
+    );
+}
+
+#[test]
+fn semaphore_release_preserves_grants_after_panicking_wake() {
+    let sem = Semaphore::new(2);
+    let held = sem.try_acquire_many(2).unwrap();
+    let mut first = Box::pin(sem.acquire());
+    let mut second = pin!(sem.acquire());
+    let bad = Waker::from(Arc::new(PanickingWaker));
+    let count = CountingWaker::new();
+    assert!(first
+        .as_mut()
+        .poll(&mut Context::from_waker(&bad))
+        .is_pending());
+    assert!(poll_once(second.as_mut(), &count).is_pending());
+    drop(held);
+    assert_eq!(count.count(), 1);
+    drop(first);
+    assert!(matches!(poll_noop(second.as_mut()), Poll::Ready(Ok(_))));
+    assert_eq!(sem.available_permits(), 2);
+}
+
+#[test]
+fn wake_all_contains_nested_panic_payload_destructor_in_notify_and_semaphore() {
+    struct SecondaryDropPanic;
+    impl Drop for SecondaryDropPanic {
+        fn drop(&mut self) {
+            panic!("secondary destructor");
+        }
+    }
+    struct PrimaryDropPanic;
+    impl Drop for PrimaryDropPanic {
+        fn drop(&mut self) {
+            panic::panic_any(SecondaryDropPanic);
+        }
+    }
+    struct NestedPanicWaker;
+    impl Wake for NestedPanicWaker {
+        fn wake(self: Arc<Self>) {
+            panic::panic_any(PrimaryDropPanic);
+        }
+    }
+
+    let first_bad = Waker::from(Arc::new(PanickingWaker));
+    let nested_bad = Waker::from(Arc::new(NestedPanicWaker));
+
+    // Notify::notify_waiters()
+    let notify = Notify::new();
+    let mut n1 = pin!(notify.notified());
+    let mut n2 = pin!(notify.notified());
+    let mut n3 = pin!(notify.notified());
+    let n_count = CountingWaker::new();
+    assert!(n1
+        .as_mut()
+        .poll(&mut Context::from_waker(&first_bad))
+        .is_pending());
+    assert!(n2
+        .as_mut()
+        .poll(&mut Context::from_waker(&nested_bad))
+        .is_pending());
+    assert!(poll_once(n3.as_mut(), &n_count).is_pending());
+    let res = panic::catch_unwind(AssertUnwindSafe(|| notify.notify_waiters()));
+    assert!(res.is_err(), "first panic must still propagate");
+    assert_eq!(n_count.count(), 1, "third notify waiter must be woken");
+    assert_eq!(poll_noop(n3.as_mut()), Poll::Ready(()));
+
+    // Semaphore::close()
+    let sem = Semaphore::new(0);
+    let mut s1 = pin!(sem.acquire());
+    let mut s2 = pin!(sem.acquire());
+    let mut s3 = pin!(sem.acquire());
+    let s_count = CountingWaker::new();
+    assert!(s1
+        .as_mut()
+        .poll(&mut Context::from_waker(&first_bad))
+        .is_pending());
+    assert!(s2
+        .as_mut()
+        .poll(&mut Context::from_waker(&nested_bad))
+        .is_pending());
+    assert!(poll_once(s3.as_mut(), &s_count).is_pending());
+    let res = panic::catch_unwind(AssertUnwindSafe(|| sem.close()));
+    assert!(res.is_err(), "first panic must still propagate");
+    assert_eq!(s_count.count(), 1, "third semaphore waiter must be woken");
+    assert!(matches!(poll_noop(s3.as_mut()), Poll::Ready(Err(_))));
+}

@@ -478,6 +478,20 @@
       "path": "crates/akku/src/sse"
     },
     {
+      "name": "sync",
+      "family": null,
+      "status": "native",
+      "wasm32": true,
+      "feature": null,
+      "wave": 2,
+      "summary": "std::sync superset with safe async Mutex, Semaphore, Notify, and oneshot and MPMC channels.",
+      "owners": ["LukasLow"],
+      "tags": ["sync", "async", "concurrency", "channels", "std-superset"],
+      "derived_tags": ["native-0dep", "wasm32"],
+      "source": null,
+      "path": "crates/akku/src/sync"
+    },
+    {
       "name": "task",
       "family": null,
       "status": "native",

@@ -1,6 +1,21 @@
 # akku
 
-The main Akku crate. Add this one dependency and import from domain modules:
+Starting with 0.0.3, the default feature set is empty. Enable modules by
+name. Cargo includes their prerequisites automatically.
+
+- `features = ["json"]` builds the JSON module without external dependencies.
+- `features = ["native"]` enables all dependency-free modules.
+- `features = ["full"]` restores the complete 0.0.2 API, including HTTP.
+- `http-client` enables the synchronous, plain HTTP/1.1 client without the server.
+- `http` brings in axum, Tokio and the route macros. `html` works independently.
+- `task` and `net` share a reactor and enable each other. `diff` enables `text`.
+
+For the web example below, use:
+
+```toml
+[dependencies]
+akku = { version = "0.0.3", features = ["html", "http"] }
+```
 
 ```rust
 use akku::html::Html;
@@ -21,11 +36,6 @@ async fn main() -> Result<()> {
     App::new().mount(home).mount(user).serve("127.0.0.1:3000").await
 }
 ```
-
-Features:
-
-- `http` (default) — axum/tokio behind `akku::http`
-- `default-features = false` — HTML only, no HTTP dependency
 
 See the repository [README](https://github.com/LukasLow/akku),
 [Namespace](https://github.com/LukasLow/akku/blob/main/Namespace.md) and

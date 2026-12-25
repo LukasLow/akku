@@ -72,7 +72,7 @@ fn snapshot_update_compare_crlf_and_lcs_diff() {
     assert!(big_diff.to_string().contains("row-1500-edited"));
 }
 
-#[cfg(feature = "http")]
+#[cfg(all(feature = "http", feature = "html"))]
 #[test]
 fn http_test_server_and_client_round_trip() {
     use akku::html::Html;

@@ -1,0 +1,3 @@
+kind: Added
+body: Add the sync feature with standard synchronization types, an async mutex, a semaphore, notifications, and one-shot and multi-consumer channels.
+time: 2026-12-25T00:00:00Z

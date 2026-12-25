@@ -7,9 +7,7 @@
 //! value namespace and does not conflict with the sibling module
 //! [`akku::sync::channel`](crate::sync::channel).
 
-// G3 stub allows — remove in G4.
-#![allow(dead_code, unused_variables)]
-
+use super::wait::*;
 use std::error::Error;
 use std::fmt;
 use std::future::Future;
@@ -19,7 +17,19 @@ use std::task::{Context, Poll};
 
 /// Creates a new one-shot channel, returning the sending and receiving halves.
 pub fn channel<T>() -> (Sender<T>, Receiver<T>) {
-    todo!()
+    let inner = Arc::new(StdMutex::new(State {
+        value: None,
+        closed: false,
+        sender_done: false,
+        rx: None,
+        tx: None,
+    }));
+    (
+        Sender {
+            inner: inner.clone(),
+        },
+        Receiver { inner, done: false },
+    )
 }
 
 /// Sending half of a [`oneshot`](self) channel.
@@ -27,7 +37,7 @@ pub fn channel<T>() -> (Sender<T>, Receiver<T>) {
 /// Can send at most one value via [`send`](Self::send). Dropping the sender
 /// without sending causes the [`Receiver`] to resolve with [`RecvError`].
 pub struct Sender<T> {
-    inner: Arc<StdMutex<Option<T>>>,
+    inner: Arc<StdMutex<State<T>>>,
 }
 
 impl<T> Sender<T> {
@@ -36,31 +46,55 @@ impl<T> Sender<T> {
     /// Fails with [`SendError`] containing `value` if the receiver was already
     /// dropped or closed via [`Receiver::close`].
     pub fn send(self, value: T) -> Result<(), SendError<T>> {
-        todo!()
+        let mut s = lock(&self.inner);
+        if s.closed {
+            return Err(SendError(value));
+        }
+        s.value = Some(value);
+        s.sender_done = true;
+        Ok(())
     }
 
     /// Completes when the associated [`Receiver`] is dropped or closed.
     ///
     /// Cancellation-safe.
     pub async fn closed(&mut self) {
-        todo!()
+        let _registration = Clear(&self.inner);
+        std::future::poll_fn(|cx| {
+            std::task::ready!(poll_budget(cx));
+            let mut s = lock(&self.inner);
+            if s.closed {
+                return ready(());
+            }
+            let old = s.tx.replace(cx.waker().clone());
+            drop(s);
+            drop(old);
+            Poll::Pending
+        })
+        .await
     }
 
     /// Returns `true` if the associated [`Receiver`] has been dropped or closed.
     pub fn is_closed(&self) -> bool {
-        todo!()
+        lock(&self.inner).closed
     }
 }
 
 impl<T> fmt::Debug for Sender<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        todo!()
+        f.debug_struct("Sender")
+            .field("closed", &self.is_closed())
+            .finish()
     }
 }
 
 impl<T> Drop for Sender<T> {
     fn drop(&mut self) {
-        todo!()
+        let mut s = lock(&self.inner);
+        s.sender_done = true;
+        let w = s.rx.take();
+        drop(s);
+        wake_committed(w)
     }
 }
 
@@ -78,7 +112,8 @@ impl<T> Drop for Sender<T> {
 /// (`"polled after completion"`).
 #[must_use = "futures do nothing unless you `.await` or poll them"]
 pub struct Receiver<T> {
-    inner: Arc<StdMutex<Option<T>>>,
+    done: bool,
+    inner: Arc<StdMutex<State<T>>>,
 }
 
 impl<T> Receiver<T> {
@@ -88,7 +123,7 @@ impl<T> Receiver<T> {
     /// sent yet, or [`TryRecvError::Closed`] if the sender dropped without
     /// sending (or the value was already received).
     pub fn try_recv(&mut self) -> Result<T, TryRecvError> {
-        todo!()
+        lock(&self.inner).receive()
     }
 
     /// Prevents any future [`Sender::send`] from succeeding and wakes any task
@@ -97,7 +132,13 @@ impl<T> Receiver<T> {
     /// A value already sent before `close` was called can still be received via
     /// [`try_recv`](Self::try_recv) or `.await`.
     pub fn close(&mut self) {
-        todo!()
+        let mut s = lock(&self.inner);
+        s.closed = true;
+        let w = s.tx.take();
+        let old = s.rx.take();
+        drop(s);
+        wake_committed(w);
+        isolate_waker(|| drop(old))
     }
 
     /// Blocks the current OS thread until a value is received or the [`Sender`]
@@ -113,7 +154,7 @@ impl<T> Receiver<T> {
     #[cfg(not(target_arch = "wasm32"))]
     #[track_caller]
     pub fn blocking_recv(self) -> Result<T, RecvError> {
-        todo!()
+        blocking(self)
     }
 }
 
@@ -121,19 +162,36 @@ impl<T> Future for Receiver<T> {
     type Output = Result<T, RecvError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        todo!()
+        assert!(!self.done, "polled after completion");
+        std::task::ready!(poll_budget(cx));
+        let mut s = lock(&self.inner);
+        let result = match s.receive() {
+            Ok(v) => Ok(v),
+            Err(TryRecvError::Closed) => Err(RecvError),
+            Err(TryRecvError::Empty) => {
+                let old = s.rx.replace(cx.waker().clone());
+                drop(s);
+                drop(old);
+                return Poll::Pending;
+            }
+        };
+        drop(s);
+        self.get_mut().done = true;
+        ready(result)
     }
 }
 
 impl<T> fmt::Debug for Receiver<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        todo!()
+        f.debug_struct("Receiver")
+            .field("done", &self.done)
+            .finish()
     }
 }
 
 impl<T> Drop for Receiver<T> {
     fn drop(&mut self) {
-        todo!()
+        self.close()
     }
 }
 
@@ -146,7 +204,7 @@ pub struct SendError<T>(
 
 impl<T> fmt::Display for SendError<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        todo!()
+        f.write_str("receiver closed")
     }
 }
 
@@ -158,7 +216,7 @@ pub struct RecvError;
 
 impl fmt::Display for RecvError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        todo!()
+        f.write_str("channel closed")
     }
 }
 
@@ -175,8 +233,35 @@ pub enum TryRecvError {
 
 impl fmt::Display for TryRecvError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        todo!()
+        f.write_str(match self {
+            Self::Empty => "channel empty",
+            Self::Closed => "channel closed",
+        })
     }
 }
 
 impl Error for TryRecvError {}
+
+struct State<T> {
+    value: Option<T>,
+    sender_done: bool,
+    closed: bool,
+    rx: Option<std::task::Waker>,
+    tx: Option<std::task::Waker>,
+}
+impl<T> State<T> {
+    fn receive(&mut self) -> Result<T, TryRecvError> {
+        self.value.take().ok_or(if self.sender_done || self.closed {
+            TryRecvError::Closed
+        } else {
+            TryRecvError::Empty
+        })
+    }
+}
+struct Clear<'a, T>(&'a StdMutex<State<T>>);
+impl<T> Drop for Clear<'_, T> {
+    fn drop(&mut self) {
+        let old = lock(self.0).tx.take();
+        drop(old)
+    }
+}

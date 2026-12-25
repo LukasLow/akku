@@ -1,8 +1,6 @@
 //! Async FIFO mutual-exclusion lock without poisoning.
 
-// G3 stub allows — remove in G4.
-#![allow(dead_code, unused_variables)]
-
+use super::{wait::*, Semaphore};
 use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -38,7 +36,8 @@ use std::sync::{Arc, Mutex as StdMutex};
 /// permanently locked and causes [`get_mut`](Self::get_mut) and
 /// [`into_inner`](Self::into_inner) to panic.
 pub struct AsyncMutex<T> {
-    inner: StdMutex<T>,
+    gate: Semaphore,
+    inner: StdMutex<Option<Storage<T>>>,
 }
 
 impl<T> AsyncMutex<T> {
@@ -47,7 +46,8 @@ impl<T> AsyncMutex<T> {
     /// This constructor is `const` and performs no heap allocation.
     pub const fn new(value: T) -> Self {
         Self {
-            inner: StdMutex::new(value),
+            gate: Semaphore::new(1),
+            inner: StdMutex::new(Some(Storage::Inline(value))),
         }
     }
 
@@ -56,7 +56,12 @@ impl<T> AsyncMutex<T> {
     /// Participates in the `akku::task` cooperative budget when polled inside
     /// an `akku::task` runtime. Cancellation-safe.
     pub async fn lock(&self) -> AsyncMutexGuard<'_, T> {
-        todo!()
+        self.gate.take(1).await.expect("private gate");
+        let value = self.extract();
+        AsyncMutexGuard {
+            mutex: self,
+            value: Some(value),
+        }
     }
 
     /// Waits in FIFO order until the lock is acquired, returning an owned
@@ -64,7 +69,12 @@ impl<T> AsyncMutex<T> {
     ///
     /// Cancellation-safe.
     pub async fn lock_owned(self: Arc<Self>) -> AsyncMutexOwnedGuard<T> {
-        todo!()
+        self.gate.take(1).await.expect("private gate");
+        let value = self.extract();
+        AsyncMutexOwnedGuard {
+            mutex: self,
+            value: Some(value),
+        }
     }
 
     /// Attempts to acquire the lock immediately without waiting.
@@ -72,7 +82,12 @@ impl<T> AsyncMutex<T> {
     /// Returns `None` if the lock is currently held or if any waiter is queued.
     /// Never touches the cooperative budget.
     pub fn try_lock(&self) -> Option<AsyncMutexGuard<'_, T>> {
-        todo!()
+        self.gate.try_take(1).ok()?;
+        let value = self.extract();
+        Some(AsyncMutexGuard {
+            mutex: self,
+            value: Some(value),
+        })
     }
 
     /// Attempts to acquire the lock immediately without waiting, returning an
@@ -81,7 +96,12 @@ impl<T> AsyncMutex<T> {
     /// Returns `None` if the lock is currently held or if any waiter is queued.
     /// Never touches the cooperative budget.
     pub fn try_lock_owned(self: Arc<Self>) -> Option<AsyncMutexOwnedGuard<T>> {
-        todo!()
+        self.gate.try_take(1).ok()?;
+        let value = self.extract();
+        Some(AsyncMutexOwnedGuard {
+            mutex: self,
+            value: Some(value),
+        })
     }
 
     /// Blocks the current OS thread until the lock is acquired.
@@ -99,7 +119,7 @@ impl<T> AsyncMutex<T> {
     #[cfg(not(target_arch = "wasm32"))]
     #[track_caller]
     pub fn blocking_lock(&self) -> AsyncMutexGuard<'_, T> {
-        todo!()
+        blocking(self.lock())
     }
 
     /// Blocks the current OS thread until the lock is acquired, returning an
@@ -113,7 +133,7 @@ impl<T> AsyncMutex<T> {
     #[cfg(not(target_arch = "wasm32"))]
     #[track_caller]
     pub fn blocking_lock_owned(self: Arc<Self>) -> AsyncMutexOwnedGuard<T> {
-        todo!()
+        blocking(self.lock_owned())
     }
 
     /// Returns a mutable reference to the underlying data.
@@ -125,7 +145,16 @@ impl<T> AsyncMutex<T> {
     /// Panics if a guard was previously leaked with [`std::mem::forget`].
     #[track_caller]
     pub fn get_mut(&mut self) -> &mut T {
-        todo!()
+        match self
+            .inner
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+            .expect("guard forgotten")
+        {
+            Storage::Inline(v) => v,
+            Storage::Heap(v) => v,
+        }
     }
 
     /// Consumes the mutex and returns the underlying value.
@@ -135,7 +164,15 @@ impl<T> AsyncMutex<T> {
     /// Panics if a guard was previously leaked with [`std::mem::forget`].
     #[track_caller]
     pub fn into_inner(self) -> T {
-        todo!()
+        match self
+            .inner
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .expect("guard forgotten")
+        {
+            Storage::Inline(v) => v,
+            Storage::Heap(v) => *v,
+        }
     }
 }
 
@@ -153,7 +190,10 @@ impl<T> From<T> for AsyncMutex<T> {
 
 impl<T: fmt::Debug> fmt::Debug for AsyncMutex<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        todo!()
+        match self.try_lock() {
+            Some(g) => f.debug_struct("AsyncMutex").field("data", &*g).finish(),
+            None => f.write_str("AsyncMutex { data: <locked> }"),
+        }
     }
 }
 
@@ -163,38 +203,39 @@ impl<T: fmt::Debug> fmt::Debug for AsyncMutex<T> {
 /// next queued waiter, if any.
 pub struct AsyncMutexGuard<'a, T> {
     mutex: &'a AsyncMutex<T>,
-    value: Box<T>,
+    value: Option<Box<T>>,
 }
 
 impl<T> Deref for AsyncMutexGuard<'_, T> {
     type Target = T;
 
     fn deref(&self) -> &Self::Target {
-        todo!()
+        self.value.as_deref().unwrap()
     }
 }
 
 impl<T> DerefMut for AsyncMutexGuard<'_, T> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        todo!()
+        self.value.as_deref_mut().unwrap()
     }
 }
 
 impl<T: fmt::Debug> fmt::Debug for AsyncMutexGuard<'_, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        todo!()
+        fmt::Debug::fmt(&**self, f)
     }
 }
 
 impl<T: fmt::Display> fmt::Display for AsyncMutexGuard<'_, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        todo!()
+        fmt::Display::fmt(&**self, f)
     }
 }
 
 impl<T> Drop for AsyncMutexGuard<'_, T> {
     fn drop(&mut self) {
-        todo!()
+        *lock(&self.mutex.inner) = self.value.take().map(Storage::Heap);
+        self.mutex.gate.release(1)
     }
 }
 
@@ -204,37 +245,53 @@ impl<T> Drop for AsyncMutexGuard<'_, T> {
 /// next queued waiter, if any.
 pub struct AsyncMutexOwnedGuard<T> {
     mutex: Arc<AsyncMutex<T>>,
-    value: Box<T>,
+    value: Option<Box<T>>,
 }
 
 impl<T> Deref for AsyncMutexOwnedGuard<T> {
     type Target = T;
 
     fn deref(&self) -> &Self::Target {
-        todo!()
+        self.value.as_deref().unwrap()
     }
 }
 
 impl<T> DerefMut for AsyncMutexOwnedGuard<T> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        todo!()
+        self.value.as_deref_mut().unwrap()
     }
 }
 
 impl<T: fmt::Debug> fmt::Debug for AsyncMutexOwnedGuard<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        todo!()
+        fmt::Debug::fmt(&**self, f)
     }
 }
 
 impl<T: fmt::Display> fmt::Display for AsyncMutexOwnedGuard<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        todo!()
+        fmt::Display::fmt(&**self, f)
     }
 }
 
 impl<T> Drop for AsyncMutexOwnedGuard<T> {
     fn drop(&mut self) {
-        todo!()
+        *lock(&self.mutex.inner) = self.value.take().map(Storage::Heap);
+        self.mutex.gate.release(1)
+    }
+}
+
+enum Storage<T> {
+    Inline(T),
+    Heap(Box<T>),
+}
+impl<T> AsyncMutex<T> {
+    // The private one-permit gate grants exclusive ownership before storage is touched.
+    fn extract(&self) -> Box<T> {
+        let value = lock(&self.inner).take().expect("gate held");
+        match value {
+            Storage::Inline(v) => Box::new(v),
+            Storage::Heap(v) => v,
+        }
     }
 }
