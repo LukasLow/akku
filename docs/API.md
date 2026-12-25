@@ -150,13 +150,11 @@ release. A richer error enum can come later without changing the macro surface.
 
 ```toml
 [dependencies]
-akku = "0.0.1" # http is default
-
-# HTML only, no axum/tokio:
-akku = { version = "0.0.1", default-features = false }
+akku = { version = "0.0.3", features = ["html", "http"] }
 ```
 
-The only feature in v0.0.1 is `http`. Future domains get their own features.
+As of 0.0.3 every module is opt-in. Enable `html` alone to avoid HTTP dependencies,
+`native` for all dependency-free modules or `full` for the previous default API.
 
 ## dree compatibility requirements
 
