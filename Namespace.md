@@ -47,7 +47,7 @@ level 2 = individual modules):
 | `akku::audio` | `pcm`, `wav`, `flac`, `dsp`, `midi`, `device` | Separate from image/video (e.g. for DAWs) |
 | `akku::vid` | `frame`, `codec`, `mux`, `stream`, `device` | Separate from audio/image |
 | `akku::pic` | `png`, `jpeg`, `webp`, `bmp`, `canvas`, `filter` | Separate from audio/video (e.g. image editors) |
-| `akku::crypto` | `hash`, `aead`, `sign`, `kem`, `kdf`, `rand` | Avoids collision with `std::hash`; clear audit boundary |
+| `akku::crypto` | `hash`, `aead`, `sign`, `kem`, `kdf`, `rand` | Avoids collision with `std::hash`; clear audit boundary. G1 proposes SHA-256/SHA-512 via a pinned hash adapter first. |
 | `akku::time` | `clock`, `datetime`, `duration`, `timezone`, `sleep`, `sleep_until`, `interval`, `timeout` | One coherent time, calendar, and async timer model |
 | `akku::units` | `distance`, `mass`, `time`, `temp`, `energy`, `pressure`, `speed` | Dimension system (`geo` stays separate and flat) |
 | `akku::math` | `decimal`, `linear`, `special`, `stat` | Numerics family |
